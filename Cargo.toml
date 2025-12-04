@@ -11,58 +11,61 @@ members = [
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 authors = ["GitAI Contributors"]
 license = "MIT"
 repository = "https://github.com/yourusername/gitai"
-rust-version = "1.75"
+rust-version = "1.90"
 
 [workspace.dependencies]
 # 异步运行时
-tokio = { version = "1.40", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio = { version = "1.48", features = ["full"] }
+tokio-util = { version = "0.7.17", features = ["codec"] }
 
 # Web 框架
-axum = { version = "0.7", features = ["ws", "macros"] }
-tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tower = "0.5.2"
+tower-http = { version = "0.6.7", features = ["cors", "trace"] }
 
 # 序列化
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+toml = "0.9.8"
 
 # 代码解析
-tree-sitter = "0.24"
-tree-sitter-rust = "0.23"
-tree-sitter-python = "0.23"
-tree-sitter-typescript = "0.23"
-tree-sitter-go = "0.23"
+tree-sitter = "0.25.10"
+tree-sitter-rust = "0.24.0"
+tree-sitter-c = "0.24.1" 
+tree-sitter-cpp = "0.23.4" 
+tree-sitter-java = "0.23.5" 
+tree-sitter-python = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-go = "0.25.0"
+
 
 # 图算法
-petgraph = "0.6"
+petgraph = "0.8.3"
 
 # 错误处理
-thiserror = "2.0"
-anyhow = "1.0"
+thiserror = "2.0.17"
 
 # 日志
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing = "0.1.43"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 
 # CLI
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5.53", features = ["derive", "env"] }
 
 # HTTP 客户端
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12.24", features = ["json"] }
 
 # 并发工具
-dashmap = "6.0"
-parking_lot = "0.12"
+dashmap = "7.0.0-rc2"
+parking_lot = "0.12.5"
 
 # 测试工具
-criterion = { version = "0.5", features = ["html_reports"] }
-mockall = "0.13"
+criterion = { version = "0.8.0", features = ["html_reports"] }
+mockall = "0.14.0"
 
 [profile.release]
 opt-level = 3

@@ -1,7 +1,7 @@
 # Rustfmt 配置文件 - GitAI 代码风格规范
 
 # 版本
-edition = "2021"
+edition = "2024"
 
 # 每行最大字符数
 max_width = 100

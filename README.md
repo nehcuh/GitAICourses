@@ -28,12 +28,15 @@
 ## 🎓 双重定位
 
 ### 1. 生产级工具
+
 - MCP 协议集成，无缝接入 AI 工作流
 - 高性能 Rust 实现（内存 < 500MB，响应 < 500ms）
 - 实时 Web Dashboard 可视化
 
 ### 2. 教学载体
+
 完整的 **"Rust 全栈架构师实战课程"**，涵盖：
+
 - Clean Architecture 分层设计
 - 异步编程与并发（Tokio）
 - 图算法与依赖分析（Petgraph）
@@ -43,6 +46,7 @@
 ## 🏗️ 架构设计
 
 ### Monorepo 结构
+
 ```
 gitai-monorepo/
 ├── Cargo.toml              # Workspace 根配置
@@ -55,9 +59,10 @@ gitai-monorepo/
 ```
 
 ### 技术栈
+
 - **语言**: Rust 2024 Edition
 - **异步运行时**: Tokio 1.x
-- **Web 框架**: Axum 0.7.x
+- **Web 框架**: Axum 0.8.x
 - **代码解析**: Tree-sitter
 - **图计算**: Petgraph
 - **前端**: Vue 3 + TypeScript + Vite
@@ -65,11 +70,13 @@ gitai-monorepo/
 ## 🚀 快速开始
 
 ### 前置要求
-- Rust 1.75+ (2024 Edition)
+
+- Rust 1.90+ (2024 Edition)
 - Node.js 18+ (前端开发)
 - Git 2.30+
 
 ### 安装步骤
+
 ```bash
 # 克隆仓库
 git clone https://github.com/yourusername/gitai.git
@@ -92,12 +99,12 @@ cargo test
 
 GitAI 提供以下 MCP Tools：
 
-| 工具名称 | 功能描述 | 响应时间 |
-|---------|---------|---------|
-| `scan_current_change` | 扫描代码片段的安全漏洞 | < 50ms |
-| `analyze_project_impact` | 分析文件变更的影响范围 | < 500ms |
-| `check_requirement_alignment` | 验证代码与需求的对齐性 | < 200ms |
-| `get_architecture_summary` | 获取项目架构依赖摘要 | < 100ms |
+| 工具名称                      | 功能描述               | 响应时间 |
+| ----------------------------- | ---------------------- | -------- |
+| `scan_current_change`         | 扫描代码片段的安全漏洞 | < 50ms   |
+| `analyze_project_impact`      | 分析文件变更的影响范围 | < 500ms  |
+| `check_requirement_alignment` | 验证代码与需求的对齐性 | < 200ms  |
+| `get_architecture_summary`    | 获取项目架构依赖摘要   | < 100ms  |
 
 ## 📚 开发路线图
 
@@ -110,21 +117,23 @@ GitAI 提供以下 MCP Tools：
 ## 🎯 质量标准
 
 ### 性能指标
+
 - MCP 简单查询响应时间: < 50ms
 - 复杂分析响应时间: < 500ms
 - 内存占用: < 500MB (中型项目 50K 行代码)
 - 并发支持: 5+ 同时 Tool Call 请求
 
 ### 代码质量
+
 - ✅ `cargo clippy -- -D warnings` 零警告
 - ✅ 单元测试覆盖率 > 80%
 - ✅ 所有公共 API 完整 Rustdoc 文档
 
 ## 📖 文档
 
-- [项目架构与工程规范](./GitAI项目架构与工程规范.md)
-- [课程设计规范](./GitAI课程设计规范.md)
-- [项目详细说明](./GitAI项目说明.md)
+- [项目架构与工程规范](./docs/GitAI项目架构与工程规范.md)
+- [课程设计规范](./docs/GitAI课程设计规范.md)
+- [项目详细说明](./docs/GitAI项目说明.md)
 - API 文档: `cargo doc --open`
 
 ## 🤝 贡献指南
@@ -143,6 +152,6 @@ MIT License - 详见 [LICENSE](./LICENSE)
 
 ---
 
-**📧 联系方式**: [GitHub Issues](https://github.com/yourusername/gitai/issues)
+**📧 联系方式**: [GitHub Issues](https://github.com/nehcuh/gitai/issues)
 
 **⭐ 如果这个项目对你有帮助，欢迎 Star！**
