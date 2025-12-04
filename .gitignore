@@ -1,0 +1,48 @@
+# Rust 标准 .gitignore
+
+# 编译输出
+/target/
+**/target/
+Cargo.lock
+
+# 调试符号
+*.pdb
+
+# 性能分析
+*.profraw
+*.profdata
+
+# 编辑器/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# 环境变量和配置
+.env
+.env.local
+*.local
+
+# 日志文件
+*.log
+
+# 测试覆盖率
+tarpaulin-report.html
+cobertura.xml
+lcov.info
+
+# 构建缓存
+.cache/
+
+# Node.js (前端相关)
+node_modules/
+dist/
+.nuxt/
+.vite/
+
+# 临时文件
+*.tmp
+*.bak
+.~*
