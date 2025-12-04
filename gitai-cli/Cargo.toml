@@ -1,0 +1,36 @@
+[package]
+name = "gitai-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# 本地 crate
+gitai-core = { path = "../gitai-core" }
+gitai-mcp = { path = "../gitai-mcp" }
+gitai-scanner = { path = "../gitai-scanner" }
+gitai-web = { path = "../gitai-web" }
+
+# 异步运行时
+tokio.workspace = true
+
+# CLI
+clap.workspace = true
+
+# 序列化
+serde.workspace = true
+toml.workspace = true
+
+# 错误处理
+thiserror.workspace = true
+anyhow.workspace = true
+
+# 日志
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

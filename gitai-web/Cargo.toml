@@ -1,0 +1,39 @@
+[package]
+name = "gitai-web"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# 本地 crate
+gitai-core = { path = "../gitai-core" }
+gitai-scanner = { path = "../gitai-scanner" }
+
+# 异步运行时
+tokio.workspace = true
+
+# Web 框架
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+
+# 序列化
+serde.workspace = true
+serde_json.workspace = true
+
+# 错误处理
+thiserror.workspace = true
+anyhow.workspace = true
+
+# 日志
+tracing.workspace = true
+
+# 并发工具
+dashmap.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
