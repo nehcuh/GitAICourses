@@ -1,0 +1,25 @@
+# Cargo 配置文件
+
+[build]
+# 使用所有 CPU 核心加速编译
+jobs = -1
+
+[target.x86_64-unknown-linux-gnu]
+# Linux 特定配置
+linker = "clang"
+
+[target.x86_64-apple-darwin]
+# macOS 特定配置
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
+
+[alias]
+# 自定义 cargo 命令别名
+check-all = "check --workspace --all-targets --all-features"
+test-all = "test --workspace --all-targets --all-features"
+clippy-strict = "clippy --workspace --all-targets --all-features -- -D warnings"
+fmt-check = "fmt --all -- --check"
+
+# Clippy 配置 - 严格模式
+[clippy]
+# 将所有警告视为错误
+warn-on-all-warnings = true

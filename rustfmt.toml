@@ -1,0 +1,57 @@
+# Rustfmt 配置文件 - GitAI 代码风格规范
+
+# 版本
+edition = "2021"
+
+# 每行最大字符数
+max_width = 100
+
+# 硬模式：超过 max_width 的行会报错
+error_on_line_overflow = true
+
+# 注释宽度
+comment_width = 80
+wrap_comments = true
+
+# 导入排序和分组
+imports_granularity = "Crate"
+group_imports = "StdExternalCrate"
+reorder_imports = true
+reorder_modules = true
+
+# 函数参数换行
+fn_args_layout = "Tall"
+fn_single_line = false
+
+# 链式调用
+chain_width = 60
+use_small_heuristics = "Max"
+
+# 控制流格式
+control_brace_style = "AlwaysSameLine"
+brace_style = "SameLineWhere"
+
+# 空格和缩进
+indent_style = "Block"
+tab_spaces = 4
+use_field_init_shorthand = true
+use_try_shorthand = true
+
+# 尾随逗号
+trailing_comma = "Vertical"
+trailing_semicolon = true
+
+# 格式化字符串
+format_strings = true
+format_macro_matchers = true
+format_macro_bodies = true
+
+# 文档注释
+normalize_doc_attributes = true
+normalize_comments = true
+
+# 移除多余的空行
+blank_lines_upper_bound = 1
+
+# 移除空白
+remove_nested_parens = true
