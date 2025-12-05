@@ -7,10 +7,13 @@
 //!
 //! - [`protocol`]: JSON-RPC 消息定义（Request、Response、Notification）
 //! - [`error`]: MCP 协议错误类型
+//! - [`transport`]: Stdio 传输层实现
 
 pub mod error;
 pub mod protocol;
+pub mod transport;
 
 // 重新导出常用类型
 pub use error::{McpError, Result};
 pub use protocol::{Message, Notification, Request, RequestId, Response};
+pub use transport::StdioTransport;
