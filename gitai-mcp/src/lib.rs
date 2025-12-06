@@ -8,12 +8,20 @@
 //! - [`protocol`]: JSON-RPC 消息定义（Request、Response、Notification）
 //! - [`error`]: MCP 协议错误类型
 //! - [`transport`]: Stdio 传输层实现
+//! - [`handshake`]: 协议握手相关数据结构
+//! - [`server`]: MCP 服务器实现
 
 pub mod error;
+pub mod handshake;
 pub mod protocol;
+pub mod server;
 pub mod transport;
 
 // 重新导出常用类型
 pub use error::{McpError, Result};
+pub use handshake::{
+    ClientInfo, InitializeParams, InitializeResult, ServerCapabilities, ServerInfo,
+};
 pub use protocol::{Message, Notification, Request, RequestId, Response};
+pub use server::{McpServer, ServerConfig, ServerState};
 pub use transport::StdioTransport;
