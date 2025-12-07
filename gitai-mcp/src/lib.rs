@@ -10,11 +10,14 @@
 //! - [`transport`]: Stdio 传输层实现
 //! - [`handshake`]: 协议握手相关数据结构
 //! - [`server`]: MCP 服务器实现
+//! - [`tool`]: 工具系统（Tool trait、ToolRegistry）
 
 pub mod error;
 pub mod handshake;
 pub mod protocol;
 pub mod server;
+pub mod tool;
+pub mod tools;
 pub mod transport;
 
 // 重新导出常用类型
@@ -24,4 +27,9 @@ pub use handshake::{
 };
 pub use protocol::{Message, Notification, Request, RequestId, Response};
 pub use server::{McpServer, ServerConfig, ServerState};
+pub use tool::{
+    CallToolParams, CallToolResult, InputSchema, ListToolsResult, Tool, ToolContent, ToolInfo,
+    ToolRegistry,
+};
+pub use tools::EchoTool;
 pub use transport::StdioTransport;

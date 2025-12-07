@@ -4,8 +4,9 @@
 
 use crate::{
     error::{McpError, Result},
-    handshake::{InitializeParams, InitializeResult, ServerCapabilities, ServerInfo},
+    handshake::{InitializeParams, InitializeResult, ServerCapabilities, ServerInfo, ToolsCapability},
     protocol::{ErrorObject, Message, Notification, Request, Response},
+    tool::{CallToolParams, ListToolsResult, ToolRegistry},
     transport::StdioTransport,
 };
 
@@ -52,6 +53,8 @@ pub struct McpServer {
     state: ServerState,
     /// 传输层
     transport: StdioTransport,
+    /// 工具注册表
+    tool_registry: ToolRegistry,
 }
 
 impl McpServer {
@@ -61,6 +64,7 @@ impl McpServer {
             config,
             state: ServerState::Uninitialized,
             transport: StdioTransport::new(),
+            tool_registry: ToolRegistry::new(),
         }
     }
 
@@ -72,6 +76,16 @@ impl McpServer {
     /// 获取当前状态
     pub fn state(&self) -> ServerState {
         self.state
+    }
+
+    /// 获取工具注册表的可变引用
+    pub fn tool_registry_mut(&mut self) -> &mut ToolRegistry {
+        &mut self.tool_registry
+    }
+
+    /// 获取工具注册表的引用
+    pub fn tool_registry(&self) -> &ToolRegistry {
+        &self.tool_registry
     }
 
     /// 处理 initialize 请求
@@ -94,11 +108,19 @@ impl McpServer {
         // 更新状态
         self.state = ServerState::Initialized;
 
+        // 根据注册的工具数量更新 capabilities
+        let mut capabilities = self.config.capabilities.clone();
+        if !self.tool_registry.is_empty() {
+            capabilities.tools = Some(ToolsCapability {
+                list_changed: Some(false),
+            });
+        }
+
         // 返回初始化结果
         Ok(InitializeResult::new(
             self.config.protocol_version.clone(),
             ServerInfo::new(self.config.name.clone(), self.config.version.clone()),
-            self.config.capabilities.clone(),
+            capabilities,
         ))
     }
 
@@ -133,6 +155,56 @@ impl McpServer {
 
                 // 处理初始化
                 match self.handle_initialize(params) {
+                    Ok(result) => {
+                        let result_value = serde_json::to_value(result)
+                            .map_err(|e| McpError::SerializationError(e.to_string()))?;
+                        Ok(Response::success(request.id, result_value))
+                    }
+                    Err(e) => Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(e.error_code(), e.to_string()),
+                    )),
+                }
+            }
+            "tools/list" => {
+                // 检查服务器是否已初始化
+                if self.state != ServerState::Initialized {
+                    return Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(-32002, "Server not initialized"),
+                    ));
+                }
+
+                // 列出所有工具
+                let tools = self.tool_registry.list();
+                let result = ListToolsResult { tools };
+                let result_value = serde_json::to_value(result)
+                    .map_err(|e| McpError::SerializationError(e.to_string()))?;
+                Ok(Response::success(request.id, result_value))
+            }
+            "tools/call" => {
+                // 检查服务器是否已初始化
+                if self.state != ServerState::Initialized {
+                    return Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(-32002, "Server not initialized"),
+                    ));
+                }
+
+                // 解析参数
+                let params: CallToolParams = match request.params {
+                    Some(ref value) => serde_json::from_value(value.clone())
+                        .map_err(|e| McpError::InvalidParams(e.to_string()))?,
+                    None => {
+                        return Ok(Response::error(
+                            request.id,
+                            ErrorObject::new(-32602, "Missing params"),
+                        ))
+                    }
+                };
+
+                // 调用工具
+                match self.tool_registry.call(&params.name, params.arguments).await {
                     Ok(result) => {
                         let result_value = serde_json::to_value(result)
                             .map_err(|e| McpError::SerializationError(e.to_string()))?;
