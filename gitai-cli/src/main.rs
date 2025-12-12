@@ -78,7 +78,7 @@ fn init_tracing(level: &str) -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|_| EnvFilter::try_new(level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
 
-    fmt().with_env_filter(env_filter).init();
+    fmt().with_env_filter(env_filter).with_writer(std::io::stderr).init();
     Ok(())
 }
 

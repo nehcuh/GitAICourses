@@ -33,3 +33,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+assert_cmd = "2.0.16"
+serde_json = { workspace = true }
