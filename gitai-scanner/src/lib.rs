@@ -1,4 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Severity {
@@ -118,9 +124,171 @@ fn contains_aws_access_key(line: &str) -> bool {
         .any(|token| token.starts_with("AKIA") && token.len() >= 16)
 }
 
+/// Opengrep CLI 扫描器（兼容 Semgrep JSON 输出）。
+pub struct OpengrepScanner {
+    bin: PathBuf,
+    rules: PathBuf,
+    timeout: Duration,
+    extra_args: Vec<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScannerError {
+    #[error("opengrep binary not found: {0}")]
+    BinaryMissing(String),
+    #[error("rules path missing or invalid: {0}")]
+    RulesMissing(String),
+    #[error("opengrep invocation failed: {0}")]
+    CommandFailed(String),
+    #[error("opengrep returned non-zero status: {0}")]
+    NonZero(String),
+    #[error("parse error: {0}")]
+    Parse(String),
+    #[error("io error: {0}")]
+    Io(String),
+}
+
+pub type ScanResult<T> = Result<T, ScannerError>;
+
+impl OpengrepScanner {
+    pub fn new(bin: impl AsRef<Path>, rules: impl AsRef<Path>) -> ScanResult<Self> {
+        let bin_path = bin.as_ref().to_path_buf();
+        if !bin_path.exists() {
+            return Err(ScannerError::BinaryMissing(bin_path.display().to_string()));
+        }
+
+        let rules_path = rules.as_ref().to_path_buf();
+        if !rules_path.exists() {
+            return Err(ScannerError::RulesMissing(rules_path.display().to_string()));
+        }
+
+        Ok(Self {
+            bin: bin_path,
+            rules: rules_path,
+            timeout: Duration::from_secs(5),
+            extra_args: Vec::new(),
+        })
+    }
+
+    pub fn from_env() -> ScanResult<Self> {
+        let bin = std::env::var("OPENGREP_BIN").unwrap_or_else(|_| "opengrep".to_string());
+        let rules = std::env::var("SEMGREP_RULES_PATH")
+            .map_err(|_| ScannerError::RulesMissing("SEMGREP_RULES_PATH not set".into()))?;
+
+        Self::new(bin, rules)
+    }
+
+    pub fn with_extra_args(mut self, args: Vec<String>) -> Self {
+        self.extra_args = args;
+        self
+    }
+
+    pub fn scan_snippet(&self, code: &str, path: &str) -> ScanResult<Vec<Vulnerability>> {
+        let file = self.write_temp_file(code, path)?;
+
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg("--config")
+            .arg(&self.rules)
+            .arg("--json")
+            .arg("--quiet")
+            .arg("--no-autofix")
+            .arg(file.path());
+
+        for arg in &self.extra_args {
+            cmd.arg(arg);
+        }
+
+        let output = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| ScannerError::CommandFailed(e.to_string()))?;
+
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).to_string();
+            return Err(ScannerError::NonZero(err));
+        }
+
+        let parsed: SemgrepOutput =
+            serde_json::from_slice(&output.stdout).map_err(|e| ScannerError::Parse(e.to_string()))?;
+
+        Ok(parsed
+            .results
+            .into_iter()
+            .map(|r| r.into_vulnerability(path))
+            .collect())
+    }
+
+    fn write_temp_file(&self, code: &str, _path: &str) -> ScanResult<NamedTempFile> {
+        let file = NamedTempFile::new().map_err(|e| ScannerError::Io(e.to_string()))?;
+        std::fs::write(file.path(), code).map_err(|e| ScannerError::Io(e.to_string()))?;
+        Ok(file)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SemgrepOutput {
+    #[serde(default)]
+    results: Vec<SemgrepFinding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SemgrepFinding {
+    check_id: String,
+    path: String,
+    #[serde(default)]
+    extra: Option<SemgrepExtra>,
+    start: SemgrepPosition,
+    #[serde(default)]
+    end: Option<SemgrepPosition>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SemgrepExtra {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SemgrepPosition {
+    line: u32,
+}
+
+impl SemgrepFinding {
+    fn into_vulnerability(self, default_path: &str) -> Vulnerability {
+        let severity = Severity::Medium;
+        let title = self
+            .extra
+            .as_ref()
+            .and_then(|e| e.message.clone())
+            .unwrap_or_else(|| self.check_id.clone());
+
+        Vulnerability {
+            id: self.check_id.clone(),
+            severity,
+            title,
+            description: self.check_id.clone(),
+            remediation: "Review semgrep rule remediation guidance.".to_string(),
+            location: Location {
+                file: if self.path.is_empty() {
+                    default_path.to_string()
+                } else {
+                    self.path
+                },
+                line: self.start.line,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::process::Command;
 
     #[test]
     fn returns_sample_findings() {
@@ -140,5 +308,47 @@ mod tests {
         let findings = MockScanner::scan_snippet(code, Some("main.rs"));
         assert!(findings.iter().any(|f| f.id == "G-003" && f.location.line == 2));
         assert!(findings.iter().any(|f| f.id == "G-005" && f.location.line == 3));
+    }
+
+    #[test]
+    fn opengrep_scanner_uses_cli_output() {
+        // Fake opengrep binary emitting semgrep-like JSON
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("opengrep_fake.sh");
+        let mut file = fs::File::create(&bin_path).unwrap();
+        writeln!(
+            file,
+            r#"#!/bin/sh
+cat <<'JSON'
+{{
+  "results": [
+    {{
+      "check_id": "semgrep-rule",
+      "path": "test.rs",
+      "start": {{ "line": 2 }},
+      "extra": {{ "message": "hardcoded secret" }}
+    }}
+  ]
+}}
+JSON
+"#
+        )
+        .unwrap();
+        drop(file);
+        Command::new("chmod")
+            .arg("+x")
+            .arg(&bin_path)
+            .status()
+            .unwrap();
+
+        let rules = dir.path().join("rules");
+        fs::create_dir_all(&rules).unwrap();
+
+        let scanner = OpengrepScanner::new(&bin_path, &rules).expect("scanner from env");
+        let findings = scanner.scan_snippet("let x = 1;", "test.rs").unwrap();
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "semgrep-rule");
+        assert_eq!(findings[0].location.line, 2);
     }
 }

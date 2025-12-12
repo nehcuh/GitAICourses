@@ -259,7 +259,13 @@ async fn test_tools_call_missing_params() {
 }
 
 #[tokio::test]
-async fn test_mock_scan_tool_returns_findings() {
+async fn test_scan_opengrep_fallback_to_mock() {
+    // Ensure env is unset so the tool falls back to mock scanner
+    unsafe {
+        std::env::remove_var("OPENGREP_BIN");
+        std::env::remove_var("SEMGREP_RULES_PATH");
+    }
+
     let mut server = McpServer::with_default_config();
     server
         .tool_registry_mut()
@@ -271,7 +277,7 @@ async fn test_mock_scan_tool_returns_findings() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_mock",
+        "name": "scan_opengrep",
         "arguments": { "code": "let password = \"123\"; // TODO" }
     });
     let request = Request::new(8, "tools/call").with_params(params);
@@ -285,6 +291,64 @@ async fn test_mock_scan_tool_returns_findings() {
         ToolContent::Text { text } => text.clone(),
         _ => String::new(),
     };
-    assert!(output.contains("G-001"));
-    assert!(output.contains("G-002"));
+    let findings: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let arr = findings.as_array().unwrap();
+    assert!(arr.len() >= 2);
+    assert!(arr.iter().any(|f| f.get("id") == Some(&serde_json::Value::String("SCAN_FALLBACK".into()))));
+}
+
+#[tokio::test]
+async fn test_scan_opengrep_with_fake_cli() {
+    // Fake opengrep that emits semgrep-like JSON
+    let dir = tempfile::tempdir().unwrap();
+    let bin_path = dir.path().join("opengrep_fake.sh");
+    std::fs::write(
+        &bin_path,
+        r#"#!/bin/sh
+echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5},"extra":{"message":"hardcoded secret"}}]}'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, perms).unwrap();
+    }
+
+    let rules = dir.path().join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+
+    unsafe {
+        std::env::set_var("OPENGREP_BIN", &bin_path);
+        std::env::set_var("SEMGREP_RULES_PATH", &rules);
+    }
+
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(MockScanTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_opengrep",
+        "arguments": { "code": "let x = 1;" }
+    });
+    let request = Request::new(9, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let output = match &call_result.content[0] {
+        ToolContent::Text { text } => text.clone(),
+        _ => String::new(),
+    };
+    assert!(output.contains("semgrep-rule"));
+    assert!(output.contains("\"line\": 5"));
 }

@@ -95,6 +95,10 @@ cargo run -p gitai-cli -- mcp --once
 
 # 启动 Web 服务（当前提供 /health）
 cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
+
+# 启用真实扫描（需本地安装 opengrep/semgrep，并拉取 semgrep-rules）
+# export OPENGREP_BIN=/path/to/opengrep
+# export SEMGREP_RULES_PATH=/path/to/semgrep-rules
 ```
 
 ## 🛠️ MCP 工具集
