@@ -100,6 +100,8 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # export OPENGREP_BIN=/path/to/opengrep
 # export SEMGREP_RULES_PATH=/path/to/semgrep-rules
 # Web API 占位：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`，SSE 订阅 `/scan/events`
+# 如果希望 MCP 扫描结果自动写入 Web 存储，可设置：
+# export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest
 ```
 
 ## 🛠️ MCP 工具集

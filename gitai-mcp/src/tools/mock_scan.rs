@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use gitai_scanner::{MockScanner, OpengrepScanner, ScannerError, Severity, Vulnerability};
+use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -69,6 +70,17 @@ impl Tool for MockScanTool {
         };
         let json_text =
             serde_json::to_string_pretty(&findings).unwrap_or_else(|_| "[]".to_string());
+
+        if let Some(url) = std::env::var("SCAN_WEBHOOK_URL").ok() {
+            let client = Client::new();
+            tokio::spawn(async move {
+                let _ = client
+                    .post(url)
+                    .json(&json!({ "findings": findings }))
+                    .send()
+                    .await;
+            });
+        }
 
         Ok(CallToolResult::success(vec![ToolContent::text(json_text)]))
     }

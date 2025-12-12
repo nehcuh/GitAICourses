@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/scan/results", get(list_results))
         .route("/scan/submit", post(submit_scan))
+        .route("/scan/ingest", post(ingest_scan))
         .route("/scan/events", get(scan_events))
         .with_state(state)
 }
@@ -85,6 +86,11 @@ struct PagingParams {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct IngestRequest {
+    findings: Vec<Vulnerability>,
+}
+
 #[instrument(skip(req))]
 async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRequest>) -> Response {
     let path = req.path.unwrap_or_else(|| "snippet.rs".into());
@@ -104,6 +110,12 @@ async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRe
         )
             .into_response(),
     }
+}
+
+#[instrument(skip(req, state))]
+async fn ingest_scan(State(state): State<AppState>, Json(req): Json<IngestRequest>) -> Response {
+    state.store.append(req.findings).await;
+    (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "ok" }))).into_response()
 }
 
 fn scan_code(code: &str, path: &str) -> Vec<Vulnerability> {

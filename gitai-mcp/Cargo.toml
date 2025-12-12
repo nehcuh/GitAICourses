@@ -27,6 +27,9 @@ thiserror.workspace = true
 # 日志
 tracing.workspace = true
 
+# HTTP
+reqwest.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 mockall.workspace = true
