@@ -17,10 +17,7 @@ pub struct ClientInfo {
 impl ClientInfo {
     /// 创建新的客户端信息
     pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            version: None,
-        }
+        Self { name: name.into(), version: None }
     }
 
     /// 设置版本
@@ -46,11 +43,7 @@ pub struct InitializeParams {
 impl InitializeParams {
     /// 创建新的初始化参数
     pub fn new(protocol_version: impl Into<String>, client_info: ClientInfo) -> Self {
-        Self {
-            protocol_version: protocol_version.into(),
-            client_info,
-            capabilities: None,
-        }
+        Self { protocol_version: protocol_version.into(), client_info, capabilities: None }
     }
 
     /// 设置客户端能力
@@ -81,10 +74,7 @@ pub struct ServerInfo {
 impl ServerInfo {
     /// 创建新的服务器信息
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            version: version.into(),
-        }
+        Self { name: name.into(), version: version.into() }
     }
 }
 
@@ -149,11 +139,7 @@ impl InitializeResult {
         server_info: ServerInfo,
         capabilities: ServerCapabilities,
     ) -> Self {
-        Self {
-            protocol_version: protocol_version.into(),
-            server_info,
-            capabilities,
-        }
+        Self { protocol_version: protocol_version.into(), server_info, capabilities }
     }
 }
 
@@ -220,9 +206,7 @@ mod tests {
     #[test]
     fn test_capabilities_with_tools() {
         let mut caps = ServerCapabilities::default();
-        caps.tools = Some(ToolsCapability {
-            list_changed: Some(true),
-        });
+        caps.tools = Some(ToolsCapability { list_changed: Some(true) });
 
         let json = serde_json::to_value(&caps).unwrap();
         // 调试：打印 JSON 看实际结构

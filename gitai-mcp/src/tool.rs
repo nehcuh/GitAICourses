@@ -27,11 +27,7 @@ pub struct InputSchema {
 impl InputSchema {
     /// 创建一个新的 InputSchema
     pub fn new(schema_type: impl Into<String>) -> Self {
-        Self {
-            schema_type: schema_type.into(),
-            required: None,
-            properties: None,
-        }
+        Self { schema_type: schema_type.into(), required: None, properties: None }
     }
 
     /// 设置必需的参数
@@ -66,11 +62,7 @@ impl ToolInfo {
         description: impl Into<String>,
         input_schema: InputSchema,
     ) -> Self {
-        Self {
-            name: name.into(),
-            description: description.into(),
-            input_schema,
-        }
+        Self { name: name.into(), description: description.into(), input_schema }
     }
 }
 
@@ -98,18 +90,12 @@ pub struct CallToolResult {
 impl CallToolResult {
     /// 创建成功的工具调用结果
     pub fn success(content: Vec<ToolContent>) -> Self {
-        Self {
-            content,
-            is_error: None,
-        }
+        Self { content, is_error: None }
     }
 
     /// 创建错误的工具调用结果
     pub fn error(content: Vec<ToolContent>) -> Self {
-        Self {
-            content,
-            is_error: Some(true),
-        }
+        Self { content, is_error: Some(true) }
     }
 }
 
@@ -149,27 +135,17 @@ impl ToolContent {
 
     /// 创建图片内容
     pub fn image(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
-        ToolContent::Image {
-            data: data.into(),
-            mime_type: mime_type.into(),
-        }
+        ToolContent::Image { data: data.into(), mime_type: mime_type.into() }
     }
 
     /// 创建资源内容
     pub fn resource(uri: impl Into<String>) -> Self {
-        ToolContent::Resource {
-            uri: uri.into(),
-            mime_type: None,
-        }
+        ToolContent::Resource { uri: uri.into(), mime_type: None }
     }
 
     /// 为资源内容设置 MIME 类型
     pub fn with_mime_type(mut self, mime_type: impl Into<String>) -> Self {
-        if let ToolContent::Resource {
-            mime_type: ref mut mt,
-            ..
-        } = self
-        {
+        if let ToolContent::Resource { mime_type: ref mut mt, .. } = self {
             *mt = Some(mime_type.into());
         }
         self
@@ -214,9 +190,7 @@ pub struct ToolRegistry {
 impl ToolRegistry {
     /// 创建新的工具注册表
     pub fn new() -> Self {
-        Self {
-            tools: HashMap::new(),
-        }
+        Self { tools: HashMap::new() }
     }
 
     /// 注册工具
@@ -311,11 +285,7 @@ mod tests {
     #[async_trait]
     impl Tool for TestTool {
         fn info(&self) -> ToolInfo {
-            ToolInfo::new(
-                &self.name,
-                &self.description,
-                InputSchema::new("object"),
-            )
+            ToolInfo::new(&self.name, &self.description, InputSchema::new("object"))
         }
 
         async fn call(&self, arguments: Option<Value>) -> Result<CallToolResult> {
@@ -345,11 +315,7 @@ mod tests {
 
     #[test]
     fn test_tool_info_creation() {
-        let info = ToolInfo::new(
-            "test_tool",
-            "A test tool",
-            InputSchema::new("object"),
-        );
+        let info = ToolInfo::new("test_tool", "A test tool", InputSchema::new("object"));
 
         assert_eq!(info.name, "test_tool");
         assert_eq!(info.description, "A test tool");
@@ -379,8 +345,7 @@ mod tests {
 
     #[test]
     fn test_tool_content_resource() {
-        let content = ToolContent::resource("file:///test.txt")
-            .with_mime_type("text/plain");
+        let content = ToolContent::resource("file:///test.txt").with_mime_type("text/plain");
 
         match content {
             ToolContent::Resource { uri, mime_type } => {
@@ -414,10 +379,8 @@ mod tests {
     #[test]
     fn test_registry_register() {
         let mut registry = ToolRegistry::new();
-        let tool = Arc::new(TestTool {
-            name: "test".to_string(),
-            description: "Test tool".to_string(),
-        });
+        let tool =
+            Arc::new(TestTool { name: "test".to_string(), description: "Test tool".to_string() });
 
         assert!(registry.register(tool).is_ok());
         assert_eq!(registry.len(), 1);
@@ -427,14 +390,10 @@ mod tests {
     #[test]
     fn test_registry_register_duplicate() {
         let mut registry = ToolRegistry::new();
-        let tool1 = Arc::new(TestTool {
-            name: "test".to_string(),
-            description: "Test tool 1".to_string(),
-        });
-        let tool2 = Arc::new(TestTool {
-            name: "test".to_string(),
-            description: "Test tool 2".to_string(),
-        });
+        let tool1 =
+            Arc::new(TestTool { name: "test".to_string(), description: "Test tool 1".to_string() });
+        let tool2 =
+            Arc::new(TestTool { name: "test".to_string(), description: "Test tool 2".to_string() });
 
         registry.register(tool1).unwrap();
         let result = registry.register(tool2);
@@ -445,10 +404,8 @@ mod tests {
     #[test]
     fn test_registry_get() {
         let mut registry = ToolRegistry::new();
-        let tool = Arc::new(TestTool {
-            name: "test".to_string(),
-            description: "Test tool".to_string(),
-        });
+        let tool =
+            Arc::new(TestTool { name: "test".to_string(), description: "Test tool".to_string() });
 
         registry.register(tool).unwrap();
 
@@ -463,14 +420,10 @@ mod tests {
     #[test]
     fn test_registry_list() {
         let mut registry = ToolRegistry::new();
-        let tool1 = Arc::new(TestTool {
-            name: "tool1".to_string(),
-            description: "Tool 1".to_string(),
-        });
-        let tool2 = Arc::new(TestTool {
-            name: "tool2".to_string(),
-            description: "Tool 2".to_string(),
-        });
+        let tool1 =
+            Arc::new(TestTool { name: "tool1".to_string(), description: "Tool 1".to_string() });
+        let tool2 =
+            Arc::new(TestTool { name: "tool2".to_string(), description: "Tool 2".to_string() });
 
         registry.register(tool1).unwrap();
         registry.register(tool2).unwrap();
@@ -486,10 +439,8 @@ mod tests {
     #[tokio::test]
     async fn test_registry_call() {
         let mut registry = ToolRegistry::new();
-        let tool = Arc::new(TestTool {
-            name: "echo".to_string(),
-            description: "Echo tool".to_string(),
-        });
+        let tool =
+            Arc::new(TestTool { name: "echo".to_string(), description: "Echo tool".to_string() });
 
         registry.register(tool).unwrap();
 
@@ -510,11 +461,7 @@ mod tests {
 
     #[test]
     fn test_tool_info_serialization() {
-        let info = ToolInfo::new(
-            "test",
-            "Test tool",
-            InputSchema::new("object"),
-        );
+        let info = ToolInfo::new("test", "Test tool", InputSchema::new("object"));
 
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["name"], "test");
@@ -524,10 +471,8 @@ mod tests {
 
     #[test]
     fn test_call_tool_params_serialization() {
-        let params = CallToolParams {
-            name: "echo".to_string(),
-            arguments: Some(json!({"text": "hello"})),
-        };
+        let params =
+            CallToolParams { name: "echo".to_string(), arguments: Some(json!({"text": "hello"})) };
 
         let json = serde_json::to_value(&params).unwrap();
         assert_eq!(json["name"], "echo");

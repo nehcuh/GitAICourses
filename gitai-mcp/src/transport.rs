@@ -3,7 +3,7 @@
 //! 提供基于 stdio 的 JSON-RPC 消息传输。
 //! 消息格式：每行一个 JSON 对象（JSON Lines 格式）
 
-use crate::{error::Result, protocol::Message, McpError};
+use crate::{McpError, error::Result, protocol::Message};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// Stdio 传输层
@@ -19,10 +19,7 @@ pub struct StdioTransport {
 impl StdioTransport {
     /// 创建新的 stdio 传输层
     pub fn new() -> Self {
-        Self {
-            reader: BufReader::new(tokio::io::stdin()),
-            writer: tokio::io::stdout(),
-        }
+        Self { reader: BufReader::new(tokio::io::stdin()), writer: tokio::io::stdout() }
     }
 
     /// 从 stdin 读取一条消息
@@ -93,11 +90,11 @@ impl Default for StdioTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{Message, Request, Response, Notification};
+    use crate::protocol::{Message, Notification, Request, Response};
     use serde_json::json;
-    use tokio::io::{AsyncRead, AsyncWrite};
     use std::pin::Pin;
     use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite};
 
     // 用于测试的模拟 IO 结构
     struct MockIO {
@@ -177,17 +174,11 @@ mod tests {
             Poll::Ready(Ok(buf.len()))
         }
 
-        fn poll_flush(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -201,10 +192,7 @@ mod tests {
     impl TestTransport {
         fn new(input: &str) -> Self {
             let mock_io = MockIO::new(input);
-            Self {
-                reader: BufReader::new(mock_io),
-                writer: MockIO::new(""),
-            }
+            Self { reader: BufReader::new(mock_io), writer: MockIO::new("") }
         }
 
         fn with_read_failure(mut self) -> Self {
@@ -362,8 +350,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_request() {
         // 测试写入请求消息
-        let request = Request::new(1, "test_method")
-            .with_params(json!({"param": "value"}));
+        let request = Request::new(1, "test_method").with_params(json!({"param": "value"}));
         let message = Message::Request(request);
 
         let mut transport = TestTransport::new("");
@@ -396,8 +383,7 @@ mod tests {
     #[tokio::test]
     async fn test_write_notification() {
         // 测试写入通知消息
-        let notification = Notification::new("progress")
-            .with_params(json!({"percentage": 75}));
+        let notification = Notification::new("progress").with_params(json!({"percentage": 75}));
         let message = Message::Notification(notification);
 
         let mut transport = TestTransport::new("");
@@ -443,17 +429,14 @@ mod tests {
     #[tokio::test]
     async fn test_read_write_roundtrip() {
         // 测试读写往返：写入然后读取相同的消息
-        let original_request = Request::new(42, "roundtrip_test")
-            .with_params(json!({"data": "test_data"}));
+        let original_request =
+            Request::new(42, "roundtrip_test").with_params(json!({"data": "test_data"}));
         let original_message = Message::Request(original_request);
 
         // 先写入消息
         let input_output = MockIO::new("");
         let writer = MockIO::new("");
-        let mut transport = TestTransport {
-            reader: BufReader::new(input_output),
-            writer,
-        };
+        let mut transport = TestTransport { reader: BufReader::new(input_output), writer };
 
         let write_result = transport.write_message(&original_message).await;
         assert!(write_result.is_ok());

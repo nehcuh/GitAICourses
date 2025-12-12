@@ -75,11 +75,7 @@ pub struct ErrorObject {
 impl ErrorObject {
     /// 创建新错误对象
     pub fn new(code: i32, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            data: None,
-        }
+        Self { code, message: message.into(), data: None }
     }
 
     /// 设置错误数据
@@ -151,11 +147,7 @@ pub struct Notification {
 impl Notification {
     /// 创建新通知
     pub fn new(method: impl Into<String>) -> Self {
-        Self {
-            jsonrpc: JSONRPC_VERSION.to_string(),
-            method: method.into(),
-            params: None,
-        }
+        Self { jsonrpc: JSONRPC_VERSION.to_string(), method: method.into(), params: None }
     }
 
     /// 设置参数
@@ -210,8 +202,8 @@ mod tests {
 
     #[test]
     fn test_request_serialization() {
-        let request = Request::new(1, "initialize")
-            .with_params(json!({"clientInfo": {"name": "test"}}));
+        let request =
+            Request::new(1, "initialize").with_params(json!({"clientInfo": {"name": "test"}}));
 
         let json_str = serde_json::to_string(&request).unwrap();
         assert!(json_str.contains("\"jsonrpc\":\"2.0\""));
@@ -237,8 +229,7 @@ mod tests {
 
     #[test]
     fn test_notification() {
-        let notification = Notification::new("progress")
-            .with_params(json!({"percentage": 50}));
+        let notification = Notification::new("progress").with_params(json!({"percentage": 50}));
 
         let json_str = serde_json::to_string(&notification).unwrap();
         assert!(json_str.contains("\"method\":\"progress\""));

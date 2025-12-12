@@ -94,18 +94,9 @@ mod tests {
 
     #[test]
     fn test_error_codes() {
-        assert_eq!(
-            McpError::ParseError("test".to_string()).error_code(),
-            -32700
-        );
-        assert_eq!(
-            McpError::InvalidRequest("test".to_string()).error_code(),
-            -32600
-        );
-        assert_eq!(
-            McpError::MethodNotFound("test".to_string()).error_code(),
-            -32601
-        );
+        assert_eq!(McpError::ParseError("test".to_string()).error_code(), -32700);
+        assert_eq!(McpError::InvalidRequest("test".to_string()).error_code(), -32600);
+        assert_eq!(McpError::MethodNotFound("test".to_string()).error_code(), -32601);
     }
 
     #[test]

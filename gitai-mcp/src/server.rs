@@ -4,7 +4,9 @@
 
 use crate::{
     error::{McpError, Result},
-    handshake::{InitializeParams, InitializeResult, ServerCapabilities, ServerInfo, ToolsCapability},
+    handshake::{
+        InitializeParams, InitializeResult, ServerCapabilities, ServerInfo, ToolsCapability,
+    },
     protocol::{ErrorObject, Message, Notification, Request, Response},
     tool::{CallToolParams, ListToolsResult, ToolRegistry},
     transport::StdioTransport,
@@ -92,9 +94,7 @@ impl McpServer {
     pub fn handle_initialize(&mut self, params: InitializeParams) -> Result<InitializeResult> {
         // 检查状态
         if self.state != ServerState::Uninitialized {
-            return Err(McpError::InvalidRequest(
-                "Server already initialized".to_string(),
-            ));
+            return Err(McpError::InvalidRequest("Server already initialized".to_string()));
         }
 
         // 验证协议版本
@@ -111,9 +111,7 @@ impl McpServer {
         // 根据注册的工具数量更新 capabilities
         let mut capabilities = self.config.capabilities.clone();
         if !self.tool_registry.is_empty() {
-            capabilities.tools = Some(ToolsCapability {
-                list_changed: Some(false),
-            });
+            capabilities.tools = Some(ToolsCapability { list_changed: Some(false) });
         }
 
         // 返回初始化结果
@@ -128,9 +126,7 @@ impl McpServer {
     pub fn handle_initialized(&mut self) -> Result<()> {
         // 验证状态
         if self.state != ServerState::Initialized {
-            return Err(McpError::InvalidRequest(
-                "Server not initialized".to_string(),
-            ));
+            return Err(McpError::InvalidRequest("Server not initialized".to_string()));
         }
 
         // initialized 通知只是确认，不需要额外处理
@@ -149,7 +145,7 @@ impl McpServer {
                         return Ok(Response::error(
                             request.id,
                             ErrorObject::new(-32602, "Missing params"),
-                        ))
+                        ));
                     }
                 };
 
@@ -199,12 +195,16 @@ impl McpServer {
                         return Ok(Response::error(
                             request.id,
                             ErrorObject::new(-32602, "Missing params"),
-                        ))
+                        ));
                     }
                 };
 
                 // 调用工具
-                match self.tool_registry.call(&params.name, params.arguments).await {
+                match self
+                    .tool_registry
+                    .call(&params.name, params.arguments)
+                    .await
+                {
                     Ok(result) => {
                         let result_value = serde_json::to_value(result)
                             .map_err(|e| McpError::SerializationError(e.to_string()))?;
@@ -261,9 +261,7 @@ impl McpServer {
             }
             Message::Response(_) => {
                 // 服务器不应该收到 Response
-                return Err(McpError::InvalidRequest(
-                    "Unexpected response message".to_string(),
-                ));
+                return Err(McpError::InvalidRequest("Unexpected response message".to_string()));
             }
         }
 
