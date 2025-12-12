@@ -247,15 +247,46 @@ async fn scan_dashboard() -> Html<&'static str> {
   <meta charset="UTF-8">
   <title>GitAI Scan Dashboard</title>
   <style>
-    body { font-family: Arial, sans-serif; margin: 24px; }
-    .item { border-bottom: 1px solid #eee; padding: 8px 0; }
-    .sev { font-weight: bold; margin-right: 8px; }
+    :root {
+      color-scheme: light;
+      --bg: #0f172a;
+      --card: #111827;
+      --text: #e5e7eb;
+      --accent: #22d3ee;
+      --muted: #94a3b8;
+      --high: #ef4444;
+      --med: #f59e0b;
+      --low: #22c55e;
+    }
+    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 20px 24px; display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.03); backdrop-filter: blur(6px); position: sticky; top: 0; }
+    h2 { margin: 0; font-size: 20px; letter-spacing: 0.3px; }
+    .pill { padding: 6px 12px; border-radius: 999px; background: rgba(34,211,238,0.12); color: var(--accent); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+    main { padding: 20px 24px 40px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+    .card { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; padding: 14px 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
+    .meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+    .title { font-weight: 700; margin: 0 0 6px; font-size: 15px; }
+    .sev { padding: 4px 10px; border-radius: 10px; font-weight: 700; font-size: 12px; }
+    .sev.High { background: rgba(239,68,68,0.12); color: var(--high); }
+    .sev.Medium { background: rgba(245,158,11,0.12); color: var(--med); }
+    .sev.Low { background: rgba(34,197,94,0.12); color: var(--low); }
+    .muted { color: var(--muted); font-size: 12px; }
+    .toast { position: fixed; bottom: 18px; right: 18px; background: #111827; color: var(--text); padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.06); box-shadow: 0 10px 30px rgba(0,0,0,0.35); opacity: 0; transform: translateY(10px); transition: all .3s ease; }
+    .toast.show { opacity: 1; transform: translateY(0); }
   </style>
 </head>
 <body>
-  <h2>Live Scan Results (SSE)</h2>
-  <div id="list"></div>
+  <header>
+    <h2>Live Scan Results</h2>
+    <span class="pill">SSE feed</span>
+  </header>
+  <main>
+    <div id="list" class="grid"></div>
+  </main>
+  <div id="toast" class="toast">Connected to /scan/events</div>
   <script>
+    const toast = document.getElementById('toast');
     const list = document.getElementById('list');
     const evtSource = new EventSource('/scan/events');
     evtSource.onmessage = (e) => {
@@ -263,13 +294,25 @@ async fn scan_dashboard() -> Html<&'static str> {
       list.innerHTML = '';
       data.forEach(f => {
         const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
-        const div = document.createElement('div');
-        div.className = 'item';
-        div.innerHTML = `<span class="sev">[${f.severity}]</span>${f.title} @ ${loc}`;
-        list.appendChild(div);
+        const card = document.createElement('div');
+        const sev = f.severity || 'Info';
+        card.className = 'card';
+        card.innerHTML = `
+          <div class="meta"><span class="sev ${sev}">${sev}</span><span>${loc}</span></div>
+          <p class="title">${f.title || f.id}</p>
+          <div class="muted">${f.description || ''}</div>
+        `;
+        list.appendChild(card);
       });
+      ping('Updated results');
     };
-    evtSource.onerror = () => { console.warn('SSE connection lost'); };
+    evtSource.onerror = () => { console.warn('SSE connection lost'); ping('Connection lost'); };
+
+    function ping(msg) {
+      toast.textContent = msg;
+      toast.classList.add('show');
+      setTimeout(() => toast.classList.remove('show'), 1800);
+    }
   </script>
 </body>
 </html>
