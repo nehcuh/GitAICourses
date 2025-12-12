@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use gitai_mcp::{
-    handshake::ServerCapabilities, EchoTool, McpServer, MockScanTool, ServerConfig, ToolRegistry,
+    handshake::ServerCapabilities, ArchitectureTool, EchoTool, McpServer, MockScanTool,
+    ServerConfig, ToolRegistry,
 };
 use gitai_web::{serve as web_serve, AppState, ScanStore};
 use tracing::{error, info};
@@ -124,6 +125,7 @@ async fn run_mcp(
 fn register_default_tools(registry: &mut ToolRegistry) -> gitai_mcp::Result<()> {
     registry.register(Arc::new(EchoTool::new()))?;
     registry.register(Arc::new(MockScanTool::new()))?;
+    registry.register(Arc::new(ArchitectureTool::new()))?;
     Ok(())
 }
 

@@ -352,3 +352,41 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
     assert!(output.contains("semgrep-rule"));
     assert!(output.contains("\"line\": 5"));
 }
+
+#[tokio::test]
+async fn test_architecture_tool() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": {
+            "target": "A",
+            "edges": [
+                {"from":"A","to":"B"},
+                {"from":"B","to":"C"},
+                {"from":"X","to":"A"}
+            ]
+        }
+    });
+    let request = Request::new(10, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let text = match &call_result.content[0] {
+        ToolContent::Text { text } => text.clone(),
+        _ => String::new(),
+    };
+    assert!(text.contains("A"));
+    assert!(text.contains("B"));
+    assert!(text.contains("X"));
+}
