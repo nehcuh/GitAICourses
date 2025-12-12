@@ -88,11 +88,13 @@ cargo build --release
 # 运行测试
 cargo test
 
-# 启动 MCP 服务器
-./target/release/gitai-cli server
+# 启动 MCP 服务器（stdio）
+cargo run -p gitai-cli -- mcp
+# 仅处理一条消息（便于调试/测试）
+cargo run -p gitai-cli -- mcp --once
 
-# 或启动 Web Dashboard
-./target/release/gitai-cli web --port 8080
+# 启动 Web 服务（当前提供 /health）
+cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 ```
 
 ## 🛠️ MCP 工具集
@@ -138,7 +140,7 @@ GitAI 提供以下 MCP Tools：
 
 ## 🤝 贡献指南
 
-欢迎贡献！请查看 [CONTRIBUTING.md](./CONTRIBUTING.md)（即将添加）
+欢迎贡献！请查看贡献指南：[AGENTS.md](./AGENTS.md)
 
 ## 📄 许可证
 

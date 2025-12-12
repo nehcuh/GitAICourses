@@ -49,6 +49,7 @@ petgraph = "0.8.3"
 
 # 错误处理
 thiserror = "2.0.17"
+anyhow = "1.0.93"
 
 # 日志
 tracing = "0.1.43"

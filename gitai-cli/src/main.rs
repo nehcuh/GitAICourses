@@ -1,3 +1,150 @@
-fn main() {
-    println!("Hello, world!");
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use gitai_mcp::{EchoTool, McpServer, ServerConfig, ToolRegistry, handshake::ServerCapabilities};
+use gitai_web::{AppState, serve as web_serve};
+use tracing::{error, info};
+use tracing_subscriber::{EnvFilter, fmt};
+
+#[derive(Parser, Debug)]
+#[command(name = "gitai-cli", about = "GitAI MCP/Web entrypoint", version, author)]
+struct Cli {
+    /// 全局日志级别 (trace, debug, info, warn, error)
+    #[arg(long, default_value = "info", global = true)]
+    log_level: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// 启动 MCP 服务器 (stdio)
+    Mcp {
+        /// 协议版本
+        #[arg(long, default_value = "2024-11-05")]
+        protocol_version: String,
+        /// 服务器名称
+        #[arg(long, default_value = "GitAI-MCP-Server")]
+        name: String,
+        /// 服务器版本
+        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        version: String,
+        /// 仅处理一条消息后退出（便于测试）
+        #[arg(long)]
+        once: bool,
+    },
+    /// 启动 Web 服务 (预留)
+    Web {
+        /// 监听地址
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    init_tracing(&cli.log_level)?;
+
+    match cli.command {
+        Commands::Mcp { protocol_version, name, version, once } => {
+            run_mcp(protocol_version, name, version, once)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+        }
+        Commands::Web { addr } => {
+            let addr: std::net::SocketAddr = addr.parse()?;
+            let state = AppState {
+                name: "GitAI-Web".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            web_serve(addr, state).await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn init_tracing(level: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let env_filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(level))
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+
+    fmt().with_env_filter(env_filter).init();
+    Ok(())
+}
+
+async fn run_mcp(
+    protocol_version: String,
+    name: String,
+    version: String,
+    once: bool,
+) -> gitai_mcp::Result<()> {
+    let config = ServerConfig {
+        name: name.clone(),
+        version: version.clone(),
+        protocol_version: protocol_version.clone(),
+        capabilities: ServerCapabilities::default(),
+    };
+
+    let mut server = McpServer::new(config);
+    register_default_tools(server.tool_registry_mut())?;
+
+    info!(%protocol_version, %name, %version, "MCP server ready on stdio");
+
+    if once {
+        server.run_once().await?;
+        return Ok(());
+    }
+
+    loop {
+        match server.run_once().await {
+            Ok(_) => continue,
+            Err(err) => {
+                error!(%err, "Failed to process MCP message");
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn register_default_tools(registry: &mut ToolRegistry) -> gitai_mcp::Result<()> {
+    registry.register(Arc::new(EchoTool::new()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_mcp_defaults() {
+        let cli = Cli::try_parse_from(["gitai-cli", "mcp"]).unwrap();
+        match cli.command {
+            Commands::Mcp { protocol_version, name, version, once } => {
+                assert_eq!(protocol_version, "2024-11-05");
+                assert_eq!(name, "GitAI-MCP-Server");
+                assert_eq!(version, env!("CARGO_PKG_VERSION"));
+                assert!(!once);
+            }
+            _ => panic!("Expected MCP command"),
+        }
+    }
+
+    #[test]
+    fn parse_web_with_addr() {
+        let cli = Cli::try_parse_from(["gitai-cli", "web", "--addr", "0.0.0.0:3000"]).unwrap();
+        match cli.command {
+            Commands::Web { addr } => assert_eq!(addr, "0.0.0.0:3000"),
+            _ => panic!("Expected Web command"),
+        }
+    }
 }

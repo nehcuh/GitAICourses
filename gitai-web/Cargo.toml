@@ -34,5 +34,8 @@ tracing.workspace = true
 dashmap.workspace = true
 parking_lot.workspace = true
 
+# 错误处理
+anyhow.workspace = true
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
