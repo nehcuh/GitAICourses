@@ -10,6 +10,8 @@ use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tracing::{info, instrument};
 
+use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
+
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub name: String,
@@ -66,13 +68,46 @@ struct SubmitScanRequest {
 
 #[instrument(skip(req))]
 async fn submit_scan(Json(req): Json<SubmitScanRequest>) -> Response {
-    // TODO: connect to MCP tool / scanner; currently just echoes back payload
-    let echo = serde_json::json!({
-        "status": "queued",
-        "path": req.path.unwrap_or_else(|| "snippet.rs".into()),
-        "length": req.code.len()
-    });
-    (StatusCode::ACCEPTED, Json(echo)).into_response()
+    let path = req.path.unwrap_or_else(|| "snippet.rs".into());
+    let code = req.code;
+
+    let scan = tokio::task::spawn_blocking(move || scan_code(&code, &path)).await;
+
+    match scan {
+        Ok(findings) => (StatusCode::ACCEPTED, Json(findings)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("{err}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn scan_code(code: &str, path: &str) -> Vec<Vulnerability> {
+    match OpengrepScanner::from_env()
+        .and_then(|scanner| scanner.scan_snippet(code, path))
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let mut res = MockScanner::scan_snippet(code, Some(path));
+            res.push(fallback_error(err, path));
+            res
+        }
+    }
+}
+
+fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability {
+    Vulnerability {
+        id: "SCAN_FALLBACK".to_string(),
+        severity: Severity::Low,
+        title: "Opengrep unavailable, used mock rules".to_string(),
+        description: format!("{}", err),
+        remediation: "Set OPENGREP_BIN and SEMGREP_RULES_PATH to enable real scanning.".to_string(),
+        location: gitai_scanner::Location {
+            file: path.to_string(),
+            line: 1,
+        },
+    }
 }
 
 /// 启动 Axum Web 服务

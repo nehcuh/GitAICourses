@@ -111,6 +111,9 @@ sequenceDiagram
 1. **并发模型**: 使用 `tokio` 异步运行时。对于 Tree-sitter 解析这种 CPU 密集型任务，必须使用 `tokio::task::spawn_blocking` 避免阻塞 Event Loop。
 2. **图存储**: 使用 `petgraph` 库在内存中存储依赖关系。图数据结构需要用 `Arc<RwLock<Graph>>` 包裹以实现线程安全访问。
 3. **FFI 安全**: 所有 `unsafe` 的 FFI 调用（Tree-sitter C 绑定）必须封装在 `gitai-scanner` 的独立模块中，并提供安全的 Rust Wrapper。
+4. **安全扫描**: 优先使用 `OpengrepScanner` 调用 `opengrep`（兼容 semgrep JSON），规则目录来自 `semgrep-rules`。运行前需设置环境变量：
+   - `OPENGREP_BIN`：opengrep/semgrep 可执行路径
+   - `SEMGREP_RULES_PATH`：`https://github.com/semgrep/semgrep-rules` 克隆目录
 
 ---
 
