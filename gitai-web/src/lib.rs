@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, Router},
@@ -7,6 +7,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use tokio::sync::Mutex;
 use tokio::net::TcpListener;
 use tracing::{info, instrument};
 
@@ -16,6 +17,7 @@ use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
 pub struct AppState {
     pub name: String,
     pub version: String,
+    pub store: ScanStore,
 }
 
 #[derive(Serialize)]
@@ -49,14 +51,22 @@ struct ScanResult {
 }
 
 #[instrument]
-async fn list_results() -> Response {
-    let results = vec![ScanResult {
-        id: "G-001".into(),
-        file: "src/main.rs".into(),
-        line: 12,
-        severity: "High".into(),
-        title: "Hardcoded secret (mock)".into(),
-    }];
+async fn list_results(
+    State(state): State<AppState>,
+    Query(paging): Query<PagingParams>,
+) -> Response {
+    let findings = state.store.list().await;
+    let slice = paginate(findings, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
+    let results: Vec<ScanResult> = slice
+        .into_iter()
+        .map(|f| ScanResult {
+            id: f.id,
+            file: f.location.file,
+            line: f.location.line,
+            severity: format!("{:?}", f.severity),
+            title: f.title,
+        })
+        .collect();
     (StatusCode::OK, Json(results)).into_response()
 }
 
@@ -66,15 +76,25 @@ struct SubmitScanRequest {
     path: Option<String>,
 }
 
+#[derive(Default, Deserialize, Debug)]
+struct PagingParams {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
 #[instrument(skip(req))]
-async fn submit_scan(Json(req): Json<SubmitScanRequest>) -> Response {
+async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRequest>) -> Response {
     let path = req.path.unwrap_or_else(|| "snippet.rs".into());
     let code = req.code;
 
+    let store = state.store.clone();
     let scan = tokio::task::spawn_blocking(move || scan_code(&code, &path)).await;
 
     match scan {
-        Ok(findings) => (StatusCode::ACCEPTED, Json(findings)).into_response(),
+        Ok(findings) => {
+            store.append(findings.clone()).await;
+            (StatusCode::ACCEPTED, Json(findings)).into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("{err}") })),
@@ -110,6 +130,37 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
     }
 }
 
+#[derive(Clone, Default, Debug)]
+pub struct ScanStore {
+    inner: std::sync::Arc<Mutex<Vec<Vulnerability>>>,
+}
+
+impl ScanStore {
+    pub async fn append(&self, findings: Vec<Vulnerability>) {
+        let mut guard = self.inner.lock().await;
+        guard.extend(findings);
+        // 可选：限制存储大小
+        if guard.len() > 1000 {
+            let new_len = guard.len().saturating_sub(500);
+            guard.drain(0..new_len);
+        }
+    }
+
+    pub async fn list(&self) -> Vec<Vulnerability> {
+        let guard = self.inner.lock().await;
+        guard.clone()
+    }
+}
+
+fn paginate(mut data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulnerability> {
+    if offset >= data.len() {
+        return Vec::new();
+    }
+    data.drain(0..offset);
+    data.truncate(limit);
+    data
+}
+
 /// 启动 Axum Web 服务
 pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
@@ -128,7 +179,11 @@ mod tests {
 
     #[tokio::test]
     async fn health_returns_ok() {
-        let state = AppState { name: "gitai-web-test".to_string(), version: "0.1.0".to_string() };
+        let state = AppState {
+            name: "gitai-web-test".to_string(),
+            version: "0.1.0".to_string(),
+            store: ScanStore::default(),
+        };
         let app = router(state);
 
         let response = app
