@@ -67,7 +67,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let state = AppState {
                 name: "GitAI-Web".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                store: ScanStore::new(),
+                store: ScanStore::with_persistence(
+                    std::env::var("SCAN_STORE_PATH").ok().map(std::path::PathBuf::from),
+                ),
             };
             web_serve(addr, state).await?;
         }

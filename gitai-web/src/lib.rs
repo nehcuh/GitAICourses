@@ -1,13 +1,13 @@
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::{sse::Event, IntoResponse, Response, Sse},
+    response::{sse::Event, Html, IntoResponse, Response, Sse},
     routing::{get, post, Router},
     Json,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, net::SocketAddr, time::Duration};
+use std::{collections::VecDeque, net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
@@ -36,6 +36,7 @@ pub fn router(state: AppState) -> Router {
         .route("/scan/submit", post(submit_scan))
         .route("/scan/ingest", post(ingest_scan))
         .route("/scan/events", get(scan_events))
+        .route("/scan/dashboard", get(scan_dashboard))
         .with_state(state)
 }
 
@@ -149,6 +150,7 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
 pub struct ScanStore {
     inner: std::sync::Arc<Mutex<VecDeque<Vulnerability>>>,
     watch: std::sync::Arc<tokio::sync::watch::Sender<Vec<Vulnerability>>>,
+    persist_path: Option<PathBuf>,
 }
 
 impl ScanStore {
@@ -157,6 +159,16 @@ impl ScanStore {
         Self {
             inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             watch: std::sync::Arc::new(tx),
+            persist_path: None,
+        }
+    }
+
+    pub fn with_persistence(path: Option<PathBuf>) -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
+        Self {
+            inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            watch: std::sync::Arc::new(tx),
+            persist_path: path,
         }
     }
 
@@ -172,6 +184,25 @@ impl ScanStore {
         }
         let snapshot: Vec<Vulnerability> = guard.iter().cloned().collect();
         let _ = self.watch.send(snapshot);
+
+        if let Some(path) = &self.persist_path {
+            let encoded = serde_json::to_vec(&guard.back().cloned().unwrap_or_else(|| {
+                Vulnerability {
+                    id: "EMPTY".into(),
+                    severity: Severity::Low,
+                    title: "empty".into(),
+                    description: "".into(),
+                    remediation: "".into(),
+                    location: gitai_scanner::Location { file: "".into(), line: 0 },
+                }
+            }))
+            .unwrap_or_default();
+            // best-effort append
+            let path = path.clone();
+            tokio::spawn(async move {
+                let _ = append_line(&path, &encoded).await;
+            });
+        }
     }
 
     pub async fn list(&self) -> Vec<Vulnerability> {
@@ -206,6 +237,56 @@ async fn scan_events(
     });
 
     Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn scan_dashboard() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>GitAI Scan Dashboard</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 24px; }
+    .item { border-bottom: 1px solid #eee; padding: 8px 0; }
+    .sev { font-weight: bold; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <h2>Live Scan Results (SSE)</h2>
+  <div id="list"></div>
+  <script>
+    const list = document.getElementById('list');
+    const evtSource = new EventSource('/scan/events');
+    evtSource.onmessage = (e) => {
+      const data = JSON.parse(e.data || '[]');
+      list.innerHTML = '';
+      data.forEach(f => {
+        const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+        const div = document.createElement('div');
+        div.className = 'item';
+        div.innerHTML = `<span class="sev">[${f.severity}]</span>${f.title} @ ${loc}`;
+        list.appendChild(div);
+      });
+    };
+    evtSource.onerror = () => { console.warn('SSE connection lost'); };
+  </script>
+</body>
+</html>
+"#,
+    )
+}
+
+async fn append_line(path: &PathBuf, payload: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?;
+    file.write_all(payload).await?;
+    file.write_all(b"\n").await?;
+    Ok(())
 }
 
 /// 启动 Axum Web 服务
