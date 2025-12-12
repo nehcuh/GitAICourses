@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -128,7 +127,6 @@ fn contains_aws_access_key(line: &str) -> bool {
 pub struct OpengrepScanner {
     bin: PathBuf,
     rules: PathBuf,
-    timeout: Duration,
     extra_args: Vec<String>,
 }
 
@@ -165,7 +163,6 @@ impl OpengrepScanner {
         Ok(Self {
             bin: bin_path,
             rules: rules_path,
-            timeout: Duration::from_secs(5),
             extra_args: Vec::new(),
         })
     }
@@ -176,11 +173,6 @@ impl OpengrepScanner {
             .map_err(|_| ScannerError::RulesMissing("SEMGREP_RULES_PATH not set".into()))?;
 
         Self::new(bin, rules)
-    }
-
-    pub fn with_extra_args(mut self, args: Vec<String>) -> Self {
-        self.extra_args = args;
-        self
     }
 
     pub fn scan_snippet(&self, code: &str, path: &str) -> ScanResult<Vec<Vulnerability>> {
@@ -239,16 +231,12 @@ struct SemgrepFinding {
     #[serde(default)]
     extra: Option<SemgrepExtra>,
     start: SemgrepPosition,
-    #[serde(default)]
-    end: Option<SemgrepPosition>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct SemgrepExtra {
     #[serde(default)]
     message: Option<String>,
-    #[serde(default)]
-    metadata: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
