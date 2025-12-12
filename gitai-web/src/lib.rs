@@ -1,14 +1,16 @@
 use axum::{
     extract::{Query, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::{sse::Event, IntoResponse, Response, Sse},
     routing::{get, post, Router},
     Json,
 };
+use futures::Stream;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
-use tokio::sync::Mutex;
+use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio_stream::{wrappers::WatchStream, StreamExt};
 use tracing::{info, instrument};
 
 use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
@@ -32,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/scan/results", get(list_results))
         .route("/scan/submit", post(submit_scan))
+        .route("/scan/events", get(scan_events))
         .with_state(state)
 }
 
@@ -130,12 +133,21 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
     }
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct ScanStore {
     inner: std::sync::Arc<Mutex<Vec<Vulnerability>>>,
+    watch: std::sync::Arc<tokio::sync::watch::Sender<Vec<Vulnerability>>>,
 }
 
 impl ScanStore {
+    pub fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
+        Self {
+            inner: std::sync::Arc::new(Mutex::new(Vec::new())),
+            watch: std::sync::Arc::new(tx),
+        }
+    }
+
     pub async fn append(&self, findings: Vec<Vulnerability>) {
         let mut guard = self.inner.lock().await;
         guard.extend(findings);
@@ -144,11 +156,22 @@ impl ScanStore {
             let new_len = guard.len().saturating_sub(500);
             guard.drain(0..new_len);
         }
+        let _ = self.watch.send(guard.clone());
     }
 
     pub async fn list(&self) -> Vec<Vulnerability> {
         let guard = self.inner.lock().await;
         guard.clone()
+    }
+
+    pub fn subscribe(&self) -> WatchStream<Vec<Vulnerability>> {
+        WatchStream::new(self.watch.subscribe())
+    }
+}
+
+impl Default for ScanStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -159,6 +182,17 @@ fn paginate(mut data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vu
     data.drain(0..offset);
     data.truncate(limit);
     data
+}
+
+async fn scan_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, std::io::Error>>> {
+    let stream = state.store.subscribe().map(|vulns| {
+        let payload = serde_json::to_string(&vulns).unwrap_or_else(|_| "[]".to_string());
+        Ok(Event::default().data(payload))
+    });
+
+    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 /// 启动 Axum Web 服务

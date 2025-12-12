@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use gitai_mcp::{
     handshake::ServerCapabilities, EchoTool, McpServer, MockScanTool, ServerConfig, ToolRegistry,
 };
-use gitai_web::{serve as web_serve, AppState};
+use gitai_web::{serve as web_serve, AppState, ScanStore};
 use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -67,6 +67,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let state = AppState {
                 name: "GitAI-Web".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                store: ScanStore::new(),
             };
             web_serve(addr, state).await?;
         }

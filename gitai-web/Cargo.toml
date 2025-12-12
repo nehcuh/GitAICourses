@@ -37,5 +37,9 @@ parking_lot.workspace = true
 # 错误处理
 anyhow.workspace = true
 
+# 流与 SSE
+tokio-stream = { version = "0.1.17", features = ["sync"] }
+futures = "0.3.31"
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

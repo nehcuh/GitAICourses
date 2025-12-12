@@ -99,6 +99,7 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # 启用真实扫描（第03/05课内容，需本地安装 opengrep/semgrep，并拉取 semgrep-rules）
 # export OPENGREP_BIN=/path/to/opengrep
 # export SEMGREP_RULES_PATH=/path/to/semgrep-rules
+# Web API 占位：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`，SSE 订阅 `/scan/events`
 ```
 
 ## 🛠️ MCP 工具集
