@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 # 本地 crate
 gitai-core = { path = "../gitai-core" }
+gitai-scanner = { path = "../gitai-scanner" }
 
 # 异步运行时
 tokio.workspace = true

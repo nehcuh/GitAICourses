@@ -204,15 +204,11 @@ async fn test_multiple_tools_registration() {
         .unwrap();
     server
         .tool_registry_mut()
-        .register(Arc::new(TestTool {
-            name: "test1".to_string(),
-        }))
+        .register(Arc::new(TestTool { name: "test1".to_string() }))
         .unwrap();
     server
         .tool_registry_mut()
-        .register(Arc::new(TestTool {
-            name: "test2".to_string(),
-        }))
+        .register(Arc::new(TestTool { name: "test2".to_string() }))
         .unwrap();
 
     // 初始化服务器
@@ -260,4 +256,35 @@ async fn test_tools_call_missing_params() {
     assert!(response.is_error());
     let error = response.error.unwrap();
     assert_eq!(error.code, -32602); // Invalid params
+}
+
+#[tokio::test]
+async fn test_mock_scan_tool_returns_findings() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(MockScanTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_mock",
+        "arguments": { "code": "let password = \"123\"; // TODO" }
+    });
+    let request = Request::new(8, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+
+    let output = match &call_result.content[0] {
+        ToolContent::Text { text } => text.clone(),
+        _ => String::new(),
+    };
+    assert!(output.contains("G-001"));
+    assert!(output.contains("G-002"));
 }
