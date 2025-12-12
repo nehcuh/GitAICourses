@@ -7,7 +7,7 @@ use axum::{
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::VecDeque, net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
@@ -135,7 +135,7 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
 
 #[derive(Clone, Debug)]
 pub struct ScanStore {
-    inner: std::sync::Arc<Mutex<Vec<Vulnerability>>>,
+    inner: std::sync::Arc<Mutex<VecDeque<Vulnerability>>>,
     watch: std::sync::Arc<tokio::sync::watch::Sender<Vec<Vulnerability>>>,
 }
 
@@ -143,25 +143,28 @@ impl ScanStore {
     pub fn new() -> Self {
         let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
         Self {
-            inner: std::sync::Arc::new(Mutex::new(Vec::new())),
+            inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             watch: std::sync::Arc::new(tx),
         }
     }
 
     pub async fn append(&self, findings: Vec<Vulnerability>) {
         let mut guard = self.inner.lock().await;
-        guard.extend(findings);
-        // 可选：限制存储大小
-        if guard.len() > 1000 {
-            let new_len = guard.len().saturating_sub(500);
-            guard.drain(0..new_len);
+        for f in findings {
+            guard.push_back(f);
         }
-        let _ = self.watch.send(guard.clone());
+        // 可选：限制存储大小
+        const MAX_ITEMS: usize = 1000;
+        while guard.len() > MAX_ITEMS {
+            guard.pop_front();
+        }
+        let snapshot: Vec<Vulnerability> = guard.iter().cloned().collect();
+        let _ = self.watch.send(snapshot);
     }
 
     pub async fn list(&self) -> Vec<Vulnerability> {
         let guard = self.inner.lock().await;
-        guard.clone()
+        guard.iter().cloned().collect()
     }
 
     pub fn subscribe(&self) -> WatchStream<Vec<Vulnerability>> {
@@ -175,13 +178,11 @@ impl Default for ScanStore {
     }
 }
 
-fn paginate(mut data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulnerability> {
+fn paginate(data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulnerability> {
     if offset >= data.len() {
         return Vec::new();
     }
-    data.drain(0..offset);
-    data.truncate(limit);
-    data
+    data.into_iter().skip(offset).take(limit).collect()
 }
 
 async fn scan_events(
