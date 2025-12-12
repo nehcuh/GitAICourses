@@ -49,7 +49,7 @@ impl Tool for MockScanTool {
 
         ToolInfo::new(
             "scan_mock",
-            "Returns sample vulnerabilities for a code snippet (mock scanner).",
+            "Returns mock vulnerabilities for a code snippet (keywords: TODO/FIXME/password/api_key/token/secret/AKIA...).",
             input_schema,
         )
     }
