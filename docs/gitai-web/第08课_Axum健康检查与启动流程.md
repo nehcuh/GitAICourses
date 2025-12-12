@@ -6,7 +6,7 @@
 - **Be**: 建立可扩展的 Web 服务骨架，为仪表盘与 WS 提供挂载点。
 
 ## 📝 完成内容对照
-- `gitai-web/src/lib.rs`: 定义 `AppState`、`/health` 路由、`serve` 入口；健康检查单测。
+- `gitai-web/src/lib.rs`: 定义 `AppState`、`/health` 路由、`/scan/results`（占位列表）、`/scan/submit`（占位提交流）、`serve` 入口；健康检查单测。
 - `gitai-web/Cargo.toml`: 引入 `anyhow` 作为错误返回类型。
 - `gitai-cli/src/main.rs`: `web` 子命令调用 `gitai_web::serve`，构造默认状态。
 - `README.md`: 更新 Web 启动示例。
