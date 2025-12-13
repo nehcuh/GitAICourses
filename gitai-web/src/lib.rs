@@ -57,14 +57,22 @@ struct ScanResult {
     title: String,
 }
 
+#[derive(Serialize)]
+struct ScanResponse {
+    total: usize,
+    items: Vec<ScanResult>,
+}
+
 #[instrument]
 async fn list_results(
     State(state): State<AppState>,
     Query(paging): Query<PagingParams>,
 ) -> Response {
     let findings = state.store.list().await;
-    let slice = paginate(findings, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
-    let results: Vec<ScanResult> = slice
+    let filtered = filter_findings(findings, &paging);
+    let total = filtered.len();
+    let slice = paginate(filtered, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
+    let items: Vec<ScanResult> = slice
         .into_iter()
         .map(|f| ScanResult {
             id: f.id,
@@ -74,7 +82,7 @@ async fn list_results(
             title: f.title,
         })
         .collect();
-    (StatusCode::OK, Json(results)).into_response()
+    (StatusCode::OK, Json(ScanResponse { total, items })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -87,6 +95,9 @@ struct SubmitScanRequest {
 struct PagingParams {
     offset: Option<usize>,
     limit: Option<usize>,
+    severity: Option<String>,
+    path: Option<String>,
+    q: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +249,37 @@ fn paginate(data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulner
         return Vec::new();
     }
     data.into_iter().skip(offset).take(limit).collect()
+}
+
+fn filter_findings(data: Vec<Vulnerability>, params: &PagingParams) -> Vec<Vulnerability> {
+    data.into_iter()
+        .filter(|f| {
+            if let Some(sev) = &params.severity {
+                if !format!("{:?}", f.severity).eq_ignore_ascii_case(sev) {
+                    return false;
+                }
+            }
+            true
+        })
+        .filter(|f| {
+            if let Some(p) = &params.path {
+                if !f.location.file.contains(p) {
+                    return false;
+                }
+            }
+            true
+        })
+        .filter(|f| {
+            if let Some(q) = &params.q {
+                let q = q.to_lowercase();
+                let hay = format!("{}{}{}", f.title, f.description, f.id).to_lowercase();
+                if !hay.contains(&q) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
 }
 
 async fn scan_events(

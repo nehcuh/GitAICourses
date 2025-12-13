@@ -34,8 +34,8 @@ async fn submit_scan_returns_findings() {
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let arr = body.as_array().unwrap();
-    assert!(arr.iter().any(|f| f.get("id") == Some(&"G-002".into()))); // mock finding
+    let items = body.as_array().unwrap();
+    assert!(items.iter().any(|f| f.get("id") == Some(&"G-002".into()))); // mock finding
 }
 
 #[tokio::test]
@@ -73,7 +73,7 @@ async fn list_results_respects_paging() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let arr = body.as_array().unwrap();
+    let arr = body.get("items").unwrap().as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0].get("id"), Some(&"B".into()));
 }
