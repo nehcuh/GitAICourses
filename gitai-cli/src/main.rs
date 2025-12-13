@@ -71,6 +71,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 store: ScanStore::with_persistence(
                     std::env::var("SCAN_STORE_PATH").ok().map(std::path::PathBuf::from),
                 ),
+                ingest_token: std::env::var("SCAN_INGEST_TOKEN").ok(),
             };
             web_serve(addr, state).await?;
         }

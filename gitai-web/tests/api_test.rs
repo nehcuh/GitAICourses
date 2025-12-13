@@ -7,8 +7,12 @@ use tower::ServiceExt;
 
 #[tokio::test]
 async fn submit_scan_returns_findings() {
-    let state =
-        AppState { name: "gitai-web-test".into(), version: "0.1.0".into(), store: ScanStore::default() };
+    let state = AppState {
+        name: "gitai-web-test".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+    };
     let app = router(state);
 
     let payload = r#"{"code":"let password = \"123\"; // TODO","path":"src/main.rs"}"#;
@@ -58,7 +62,7 @@ async fn list_results_respects_paging() {
         ])
         .await;
 
-    let state = AppState { name: "web".into(), version: "0.1.0".into(), store };
+    let state = AppState { name: "web".into(), version: "0.1.0".into(), store, ingest_token: None };
     let app = router(state);
 
     let response = app

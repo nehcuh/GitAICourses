@@ -12,6 +12,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
 use tracing::{info, instrument};
+use serde_json::json;
 
 use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
 
@@ -20,6 +21,7 @@ pub struct AppState {
     pub name: String,
     pub version: String,
     pub store: ScanStore,
+    pub ingest_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -92,6 +94,9 @@ struct IngestRequest {
     findings: Vec<Vulnerability>,
 }
 
+#[derive(Clone, Debug)]
+struct IngestToken(Option<String>);
+
 #[instrument(skip(req))]
 async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRequest>) -> Response {
     let path = req.path.unwrap_or_else(|| "snippet.rs".into());
@@ -114,7 +119,25 @@ async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRe
 }
 
 #[instrument(skip(req, state))]
-async fn ingest_scan(State(state): State<AppState>, Json(req): Json<IngestRequest>) -> Response {
+async fn ingest_scan(
+    State(state): State<AppState>,
+    Json(req): Json<IngestRequest>,
+) -> Response {
+    if let Some(expected) = state.ingest_token.as_ref() {
+        let provided = std::env::var("SCAN_INGEST_TOKEN").unwrap_or_default();
+        if &provided != expected {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+        }
+    }
+
+    if state.ingest_token.is_some() && std::env::var("SCAN_INGEST_TOKEN").is_err() {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"missing token"}))).into_response();
+    }
+
+    if state.ingest_token.is_some() && std::env::var("SCAN_INGEST_TOKEN").ok() != state.ingest_token {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    }
+
     state.store.append(req.findings).await;
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "ok" }))).into_response()
 }
@@ -354,6 +377,7 @@ mod tests {
             name: "gitai-web-test".to_string(),
             version: "0.1.0".to_string(),
             store: ScanStore::default(),
+            ingest_token: None,
         };
         let app = router(state);
 
