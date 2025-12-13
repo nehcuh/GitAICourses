@@ -94,9 +94,6 @@ struct IngestRequest {
     findings: Vec<Vulnerability>,
 }
 
-#[derive(Clone, Debug)]
-struct IngestToken(Option<String>);
-
 #[instrument(skip(req))]
 async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRequest>) -> Response {
     let path = req.path.unwrap_or_else(|| "snippet.rs".into());
@@ -128,14 +125,6 @@ async fn ingest_scan(
         if &provided != expected {
             return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
         }
-    }
-
-    if state.ingest_token.is_some() && std::env::var("SCAN_INGEST_TOKEN").is_err() {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"missing token"}))).into_response();
-    }
-
-    if state.ingest_token.is_some() && std::env::var("SCAN_INGEST_TOKEN").ok() != state.ingest_token {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
 
     state.store.append(req.findings).await;

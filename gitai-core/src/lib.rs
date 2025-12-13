@@ -1,6 +1,5 @@
 use petgraph::graph::NodeIndex;
 use petgraph::visit::{Dfs, Reversed};
-use petgraph::Direction;
 use petgraph::Graph;
 use std::collections::HashMap;
 
