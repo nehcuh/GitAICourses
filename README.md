@@ -104,6 +104,8 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest
 # 如需持久化扫描结果到文件（JSON Lines），可设置：
 # export SCAN_STORE_PATH=/tmp/scan_results.jsonl
+# 如需保护 ingest 接口，开启 token：
+# export SCAN_INGEST_TOKEN=your_token  # MCP 端同样需设置该变量以通过校验
 ```
 
 ## 🛠️ MCP 工具集
