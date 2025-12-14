@@ -77,3 +77,86 @@ async fn list_results_respects_paging() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0].get("id"), Some(&"B".into()));
 }
+
+#[tokio::test]
+async fn ingest_scan_requires_token() {
+    let store = ScanStore::default();
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store,
+        ingest_token: Some("secret".into()),
+    };
+    let app = router(state);
+
+    let payload = r#"{"findings":[{"id":"X","severity":"Low","title":"t","description":"d","remediation":"r","location":{"file":"a","line":1}}]}"#;
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/scan/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/scan/ingest")
+                .header("content-type", "application/json")
+                .header("Authorization", "Bearer secret")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn list_results_reads_persisted_file() {
+    let path = std::env::temp_dir().join(format!(
+        "scan_store_test_{}.jsonl",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    ));
+
+    let store = ScanStore::with_persistence(Some(path.clone()));
+    store
+        .append(vec![gitai_scanner::Vulnerability {
+            id: "PERSIST".into(),
+            severity: gitai_scanner::Severity::Medium,
+            title: "persisted".into(),
+            description: "persisted".into(),
+            remediation: "fix".into(),
+            location: gitai_scanner::Location { file: "src/main.rs".into(), line: 7 },
+        }])
+        .await;
+
+    // 新实例仅依赖持久化文件
+    let store_cold = ScanStore::with_persistence(Some(path.clone()));
+    let state =
+        AppState { name: "web".into(), version: "0.1.0".into(), store: store_cold, ingest_token: None };
+    let app = router(state);
+
+    let response = app
+        .oneshot(Request::builder().uri("/scan/results").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let items = json.get("items").and_then(|v| v.as_array()).unwrap();
+    assert!(items.iter().any(|i| i.get("id") == Some(&"PERSIST".into())));
+
+    let _ = tokio::fs::remove_file(path).await;
+}

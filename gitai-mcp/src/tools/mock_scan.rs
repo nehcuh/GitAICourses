@@ -71,7 +71,7 @@ impl Tool for MockScanTool {
         let json_text =
             serde_json::to_string_pretty(&findings).unwrap_or_else(|_| "[]".to_string());
 
-        if let Some(url) = std::env::var("SCAN_WEBHOOK_URL").ok() {
+        if let Ok(url) = std::env::var("SCAN_WEBHOOK_URL") {
             let client = Client::new();
             tokio::spawn(async move {
                 let _ = client

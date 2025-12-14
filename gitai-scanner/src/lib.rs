@@ -169,10 +169,25 @@ impl OpengrepScanner {
 
     pub fn from_env() -> ScanResult<Self> {
         let bin = std::env::var("OPENGREP_BIN").unwrap_or_else(|_| "opengrep".to_string());
-        let rules = std::env::var("SEMGREP_RULES_PATH")
-            .map_err(|_| ScannerError::RulesMissing("SEMGREP_RULES_PATH not set".into()))?;
+        let rules_env = std::env::var("SEMGREP_RULES_PATH").ok();
+        let rules_path = rules_env
+            .map(PathBuf::from)
+            .or_else(default_rules_path)
+            .ok_or_else(|| {
+                ScannerError::RulesMissing(
+                    "SEMGREP_RULES_PATH not set and default path not found. Clone semgrep-rules locally."
+                        .into(),
+                )
+            })?;
 
-        Self::new(bin, rules)
+        if !rules_path.exists() {
+            return Err(ScannerError::RulesMissing(format!(
+                "rules path missing: {} (clone https://github.com/semgrep/semgrep-rules)",
+                rules_path.display()
+            )));
+        }
+
+        Self::new(bin, rules_path)
     }
 
     pub fn scan_snippet(&self, code: &str, path: &str) -> ScanResult<Vec<Vulnerability>> {
@@ -216,6 +231,13 @@ impl OpengrepScanner {
         std::fs::write(file.path(), code).map_err(|e| ScannerError::Io(e.to_string()))?;
         Ok(file)
     }
+}
+
+fn default_rules_path() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .map(|home| home.join(".cache/semgrep-rules"))
 }
 
 #[derive(Debug, Deserialize)]

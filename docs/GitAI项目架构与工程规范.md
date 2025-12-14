@@ -112,10 +112,7 @@ LLM 可调用的原子能力列表：
    行为: 拉取 Story 验收标准，进行简单的语义匹配（模拟）。
 
 4. get_architecture_summary()
-   行为: 返回项目核心模块依赖关系的文本摘要。5. 工程限制与原则
-   零 Panic 原则: 服务端除了启动阶段，运行时禁止 panic!，必须返回 Result。
-   性能优先: Tree-sitter 解析与图计算必须在独立线程池中运行 (tokio::spawn_blocking)，不阻塞 MCP 响应主线程。
-   本地优先: 所有分析默认本地完成，只有用户显式配置才可发送数据到远程。
+   行为: 返回项目核心模块依赖关系的文本摘要。输入可提供 `edges`（from->to）或 `files`（file -> deps[]），`target` 为分析起点；`auto: true` + `root` 可自动扫描代码（Rust: `mod`/`use crate::`；JS/TS: 相对 `import`/`require`；Python: `import`/`from`，覆盖 `src`/`src/main/python`；Java: `import`，覆盖 `src`/`src/main/java`/`src/test/java`），未传 `changed_files` 时默认使用 `git status --porcelain -uall` 作为变更列表（可通过 `include_git_changes=false` 关闭，CLI: `gitai-cli mcp --include-git-changes=false`），输出包含多目标 `impacts`。
 
 ## 5. 工程限制与原则
 

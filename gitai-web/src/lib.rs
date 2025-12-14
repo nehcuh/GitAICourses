@@ -1,13 +1,18 @@
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{sse::Event, Html, IntoResponse, Response, Sse},
     routing::{get, post, Router},
     Json,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    net::SocketAddr,
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
@@ -129,11 +134,12 @@ async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRe
 #[instrument(skip(req, state))]
 async fn ingest_scan(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<IngestRequest>,
 ) -> Response {
     if let Some(expected) = state.ingest_token.as_ref() {
-        let provided = std::env::var("SCAN_INGEST_TOKEN").unwrap_or_default();
-        if &provided != expected {
+        let provided = extract_token(&headers);
+        if provided.as_deref() != Some(expected.as_str()) {
             return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
         }
     }
@@ -169,6 +175,22 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
     }
 }
 
+fn extract_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(bearer) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let prefix = "Bearer ";
+        if let Some(stripped) = bearer.strip_prefix(prefix) {
+            return Some(stripped.to_string());
+        }
+    }
+    headers
+        .get("x-scan-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct ScanStore {
     inner: std::sync::Arc<Mutex<VecDeque<Vulnerability>>>,
@@ -196,41 +218,50 @@ impl ScanStore {
     }
 
     pub async fn append(&self, findings: Vec<Vulnerability>) {
-        let mut guard = self.inner.lock().await;
-        for f in findings {
-            guard.push_back(f);
+        let last;
+        {
+            let mut guard = self.inner.lock().await;
+            for f in findings {
+                guard.push_back(f);
+            }
+            // 可选：限制存储大小
+            const MAX_ITEMS: usize = 1000;
+            while guard.len() > MAX_ITEMS {
+                guard.pop_front();
+            }
+            let snapshot: Vec<Vulnerability> = guard.iter().cloned().collect();
+            let _ = self.watch.send(snapshot);
+            last = guard.back().cloned();
         }
-        // 可选：限制存储大小
-        const MAX_ITEMS: usize = 1000;
-        while guard.len() > MAX_ITEMS {
-            guard.pop_front();
-        }
-        let snapshot: Vec<Vulnerability> = guard.iter().cloned().collect();
-        let _ = self.watch.send(snapshot);
 
-        if let Some(path) = &self.persist_path {
-            let encoded = serde_json::to_vec(&guard.back().cloned().unwrap_or_else(|| {
-                Vulnerability {
-                    id: "EMPTY".into(),
-                    severity: Severity::Low,
-                    title: "empty".into(),
-                    description: "".into(),
-                    remediation: "".into(),
-                    location: gitai_scanner::Location { file: "".into(), line: 0 },
-                }
-            }))
-            .unwrap_or_default();
-            // best-effort append
-            let path = path.clone();
-            tokio::spawn(async move {
+        if let (Some(path), Some(tail)) = (self.persist_path.clone(), last)
+            && let Ok(encoded) = serde_json::to_vec(&tail) {
                 let _ = append_line(&path, &encoded).await;
-            });
-        }
+            }
     }
 
     pub async fn list(&self) -> Vec<Vulnerability> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        if let Some(path) = &self.persist_path {
+            for v in read_persisted(path).await {
+                let key = (v.id.clone(), v.location.file.clone(), v.location.line);
+                if seen.insert(key) {
+                    out.push(v);
+                }
+            }
+        }
+
         let guard = self.inner.lock().await;
-        guard.iter().cloned().collect()
+        for v in guard.iter() {
+            let key = (v.id.clone(), v.location.file.clone(), v.location.line);
+            if seen.insert(key) {
+                out.push(v.clone());
+            }
+        }
+
+        out
     }
 
     pub fn subscribe(&self) -> WatchStream<Vec<Vulnerability>> {
@@ -254,19 +285,17 @@ fn paginate(data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulner
 fn filter_findings(data: Vec<Vulnerability>, params: &PagingParams) -> Vec<Vulnerability> {
     data.into_iter()
         .filter(|f| {
-            if let Some(sev) = &params.severity {
-                if !format!("{:?}", f.severity).eq_ignore_ascii_case(sev) {
+            if let Some(sev) = &params.severity
+                && !format!("{:?}", f.severity).eq_ignore_ascii_case(sev) {
                     return false;
                 }
-            }
             true
         })
         .filter(|f| {
-            if let Some(p) = &params.path {
-                if !f.location.file.contains(p) {
+            if let Some(p) = &params.path
+                && !f.location.file.contains(p) {
                     return false;
                 }
-            }
             true
         })
         .filter(|f| {
@@ -316,9 +345,11 @@ async fn scan_dashboard() -> Html<&'static str> {
     header { padding: 20px 24px; display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.03); backdrop-filter: blur(6px); position: sticky; top: 0; }
     h2 { margin: 0; font-size: 20px; letter-spacing: 0.3px; }
     .pill { padding: 6px 12px; border-radius: 999px; background: rgba(34,211,238,0.12); color: var(--accent); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
-    main { padding: 20px 24px 40px; }
+    main { padding: 20px 24px 40px; display: grid; grid-template-columns: 3fr 1.2fr; gap: 16px; align-items: start; }
+    .panel { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
-    .card { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; padding: 14px 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
+    .card { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; padding: 14px 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); cursor: pointer; transition: border-color .2s ease; }
+    .card:hover { border-color: rgba(34,211,238,0.3); }
     .meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
     .title { font-weight: 700; margin: 0 0 6px; font-size: 15px; }
     .sev { padding: 4px 10px; border-radius: 10px; font-weight: 700; font-size: 12px; }
@@ -328,6 +359,13 @@ async fn scan_dashboard() -> Html<&'static str> {
     .muted { color: var(--muted); font-size: 12px; }
     .toast { position: fixed; bottom: 18px; right: 18px; background: #111827; color: var(--text); padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.06); box-shadow: 0 10px 30px rgba(0,0,0,0.35); opacity: 0; transform: translateY(10px); transition: all .3s ease; }
     .toast.show { opacity: 1; transform: translateY(0); }
+    .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .filters input, .filters select { background: #0b1220; color: var(--text); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 8px 10px; font-size: 13px; min-width: 150px; }
+    .btn { background: rgba(34,211,238,0.12); color: var(--accent); border: 1px solid rgba(34,211,238,0.3); border-radius: 10px; padding: 8px 12px; cursor: pointer; font-weight: 700; }
+    .btn:hover { background: rgba(34,211,238,0.18); }
+    .detail h3 { margin: 0 0 8px; }
+    .detail .section { margin-bottom: 10px; }
+    .empty { color: var(--muted); text-align: center; padding: 20px 0; }
   </style>
 </head>
 <body>
@@ -336,17 +374,95 @@ async fn scan_dashboard() -> Html<&'static str> {
     <span class="pill">SSE feed</span>
   </header>
   <main>
-    <div id="list" class="grid"></div>
+    <section>
+      <div class="panel" style="margin-bottom:12px;">
+        <div class="filters">
+          <select id="sev">
+            <option value="">Severity: Any</option>
+            <option value="High">High</option>
+            <option value="Medium">Medium</option>
+            <option value="Low">Low</option>
+          </select>
+          <input id="pathFilter" placeholder="Path contains" />
+          <input id="qFilter" placeholder="Search title/desc/id" />
+          <button class="btn" id="refresh">Refresh</button>
+        </div>
+      </div>
+      <div id="list" class="grid"></div>
+      <div id="empty" class="empty" style="display:none;">暂无数据</div>
+    </section>
+    <aside class="panel detail" id="detail">
+      <h3>详情</h3>
+      <div id="detail-body" class="muted">点击左侧卡片查看详情</div>
+    </aside>
   </main>
   <div id="toast" class="toast">Connected to /scan/events</div>
   <script>
     const toast = document.getElementById('toast');
     const list = document.getElementById('list');
-    const evtSource = new EventSource('/scan/events');
-    evtSource.onmessage = (e) => {
-      const data = JSON.parse(e.data || '[]');
+    const detail = document.getElementById('detail-body');
+    const empty = document.getElementById('empty');
+    const state = { data: [], filtered: [] };
+
+    document.getElementById('refresh').onclick = loadResults;
+    document.getElementById('sev').onchange = applyFilters;
+    document.getElementById('pathFilter').oninput = debounce(applyFilters, 200);
+    document.getElementById('qFilter').oninput = debounce(applyFilters, 200);
+
+    connectSSE();
+    loadResults();
+
+    function connectSSE() {
+      const evtSource = new EventSource('/scan/events');
+      evtSource.onmessage = (e) => {
+        const data = JSON.parse(e.data || '[]');
+        state.data = mergeByKey(state.data, data);
+        applyFilters();
+        ping('Updated results');
+      };
+      evtSource.onerror = () => { console.warn('SSE connection lost'); ping('Connection lost'); };
+    }
+
+    async function loadResults() {
+      const params = new URLSearchParams();
+      params.set('limit', '200');
+      const sev = document.getElementById('sev').value;
+      const path = document.getElementById('pathFilter').value;
+      const q = document.getElementById('qFilter').value;
+      if (sev) params.set('severity', sev);
+      if (path) params.set('path', path);
+      if (q) params.set('q', q);
+      const res = await fetch('/scan/results?' + params.toString());
+      const json = await res.json();
+      state.data = json.items || [];
+      applyFilters();
+      ping('Loaded history');
+    }
+
+    function applyFilters() {
+      const sev = document.getElementById('sev').value.toLowerCase();
+      const path = document.getElementById('pathFilter').value.toLowerCase();
+      const q = document.getElementById('qFilter').value.toLowerCase();
+      state.filtered = state.data.filter(f => {
+        const sevOk = !sev || (f.severity || '').toLowerCase() === sev;
+        const pathOk = !path || (f.location && f.location.file || '').toLowerCase().includes(path);
+        const text = `${f.title||''} ${f.description||''} ${f.id||''}`.toLowerCase();
+        const qOk = !q || text.includes(q);
+        return sevOk && pathOk && qOk;
+      });
+      render(state.filtered);
+    }
+
+    function render(items) {
       list.innerHTML = '';
-      data.forEach(f => {
+      if (!items.length) {
+        empty.style.display = 'block';
+        detail.innerHTML = '<span class="muted">无匹配结果</span>';
+        return;
+      } else {
+        empty.style.display = 'none';
+      }
+      items.forEach(f => {
         const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
         const card = document.createElement('div');
         const sev = f.severity || 'Info';
@@ -356,16 +472,46 @@ async fn scan_dashboard() -> Html<&'static str> {
           <p class="title">${f.title || f.id}</p>
           <div class="muted">${f.description || ''}</div>
         `;
+        card.onclick = () => showDetail(f);
         list.appendChild(card);
       });
-      ping('Updated results');
-    };
-    evtSource.onerror = () => { console.warn('SSE connection lost'); ping('Connection lost'); };
+      showDetail(items[0]);
+    }
+
+    function showDetail(f) {
+      const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+      detail.innerHTML = `
+        <div class="section"><strong>${f.title || f.id}</strong></div>
+        <div class="section muted">${loc}</div>
+        <div class="section">${f.description || 'No description'}</div>
+        <div class="section"><span class="muted">Remediation:</span><br>${f.remediation || 'N/A'}</div>
+        <div class="section muted">Severity: ${f.severity || 'Info'}</div>
+      `;
+    }
+
+    function mergeByKey(prev, incoming) {
+      const map = new Map();
+      prev.forEach(f => map.set(key(f), f));
+      incoming.forEach(f => map.set(key(f), f));
+      return Array.from(map.values());
+    }
+
+    function key(f) {
+      return `${f.id || ''}-${f.location?.file || ''}-${f.location?.line || 0}`;
+    }
 
     function ping(msg) {
       toast.textContent = msg;
       toast.classList.add('show');
       setTimeout(() => toast.classList.remove('show'), 1800);
+    }
+
+    function debounce(fn, delay) {
+      let t;
+      return () => {
+        clearTimeout(t);
+        t = setTimeout(fn, delay);
+      };
     }
   </script>
 </body>
@@ -384,6 +530,16 @@ async fn append_line(path: &PathBuf, payload: &[u8]) -> std::io::Result<()> {
     file.write_all(payload).await?;
     file.write_all(b"\n").await?;
     Ok(())
+}
+
+async fn read_persisted(path: &PathBuf) -> Vec<Vulnerability> {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => content
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Vulnerability>(line).ok())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// 启动 Axum Web 服务

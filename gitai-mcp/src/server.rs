@@ -11,6 +11,7 @@ use crate::{
     tool::{CallToolParams, ListToolsResult, ToolRegistry},
     transport::StdioTransport,
 };
+use tracing::warn;
 
 /// MCP 服务器状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,12 +98,12 @@ impl McpServer {
             return Err(McpError::InvalidRequest("Server already initialized".to_string()));
         }
 
-        // 验证协议版本
+        // 协议版本：允许兼容更高版本，返回自身版本
         if params.protocol_version != self.config.protocol_version {
-            return Err(McpError::InvalidRequest(format!(
-                "Unsupported protocol version: {}. Expected: {}",
+            warn!(
+                "Protocol mismatch: client={} server={}",
                 params.protocol_version, self.config.protocol_version
-            )));
+            );
         }
 
         // 更新状态
@@ -304,10 +305,11 @@ mod tests {
         let params = InitializeParams::new("1.0.0", client_info); // 错误的版本
 
         let result = server.handle_initialize(params);
-        assert!(result.is_err());
+        assert!(result.is_ok());
+        assert_eq!(server.state(), ServerState::Initialized);
 
-        let error = result.unwrap_err();
-        assert!(matches!(error, McpError::InvalidRequest(_)));
+        let init_result = result.unwrap();
+        assert_eq!(init_result.protocol_version, "2024-11-05");
     }
 
     #[test]

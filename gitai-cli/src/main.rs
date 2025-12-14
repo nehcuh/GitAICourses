@@ -36,6 +36,9 @@ enum Commands {
         /// 仅处理一条消息后退出（便于测试）
         #[arg(long)]
         once: bool,
+        /// 自动架构分析时是否采集 git 变更（映射 include_git_changes）
+        #[arg(long, default_value_t = true)]
+        include_git_changes: bool,
     },
     /// 启动 Web 服务 (预留)
     Web {
@@ -58,8 +61,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing(&cli.log_level)?;
 
     match cli.command {
-        Commands::Mcp { protocol_version, name, version, once } => {
-            run_mcp(protocol_version, name, version, once)
+        Commands::Mcp { protocol_version, name, version, once, include_git_changes } => {
+            run_mcp(protocol_version, name, version, once, include_git_changes)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
         }
@@ -94,6 +97,7 @@ async fn run_mcp(
     name: String,
     version: String,
     once: bool,
+    include_git_changes: bool,
 ) -> gitai_mcp::Result<()> {
     let config = ServerConfig {
         name: name.clone(),
@@ -103,7 +107,7 @@ async fn run_mcp(
     };
 
     let mut server = McpServer::new(config);
-    register_default_tools(server.tool_registry_mut())?;
+    register_default_tools(server.tool_registry_mut(), include_git_changes)?;
 
     info!(%protocol_version, %name, %version, "MCP server ready on stdio");
 
@@ -123,10 +127,12 @@ async fn run_mcp(
     }
 }
 
-fn register_default_tools(registry: &mut ToolRegistry) -> gitai_mcp::Result<()> {
+fn register_default_tools(registry: &mut ToolRegistry, include_git_changes: bool) -> gitai_mcp::Result<()> {
     registry.register(Arc::new(EchoTool::new()))?;
     registry.register(Arc::new(MockScanTool::new()))?;
-    registry.register(Arc::new(ArchitectureTool::new()))?;
+    let mut arch = ArchitectureTool::new();
+    arch.set_include_git_changes(include_git_changes);
+    registry.register(Arc::new(arch))?;
     Ok(())
 }
 
@@ -138,11 +144,12 @@ mod tests {
     fn parse_mcp_defaults() {
         let cli = Cli::try_parse_from(["gitai-cli", "mcp"]).unwrap();
         match cli.command {
-            Commands::Mcp { protocol_version, name, version, once } => {
+            Commands::Mcp { protocol_version, name, version, once, include_git_changes } => {
                 assert_eq!(protocol_version, "2024-11-05");
                 assert_eq!(name, "GitAI-MCP-Server");
                 assert_eq!(version, env!("CARGO_PKG_VERSION"));
                 assert!(!once);
+                assert!(include_git_changes);
             }
             _ => panic!("Expected MCP command"),
         }

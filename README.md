@@ -90,21 +90,40 @@ cargo test
 
 # 启动 MCP 服务器（stdio）
 cargo run -p gitai-cli -- mcp
+# 如无需自动采集 git 变更供架构分析，可关闭：
+# cargo run -p gitai-cli -- mcp --include-git-changes=false
+# Cherry/Cursor MCP 配置示例（使用已编译二进制）：
+# {
+#   "mcpServers": {
+#     "gitai": {
+#       "command": "/Users/huchen/Projects/Exercise/GitAICourses/target/debug/gitai-cli",
+#       "args": ["mcp", "--include-git-changes"],
+#       "env": {
+#         "cwd": "/Users/huchen/Projects/Exercise/GitAICourses",
+#         "OPENGREP_BIN": "/Users/huchen/.cargo/bin/opengrep",
+#         "SEMGREP_RULES_PATH": "/Users/huchen/.cache/semgrep-rules",
+#         "SCAN_WEBHOOK_URL": "http://127.0.0.1:8080/scan/ingest",
+#         "SCAN_INGEST_TOKEN": "your_token_if_needed"
+#       }
+#     }
+#   }
+# }
 # 仅处理一条消息（便于调试/测试）
 cargo run -p gitai-cli -- mcp --once
 
 # 启动 Web 服务（当前提供 /health）
 cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 
-# 启用真实扫描（第03/05课内容，需本地安装 opengrep/semgrep，并拉取 semgrep-rules）
+# 启用真实扫描（需本地安装 opengrep/semgrep，并拉取 semgrep-rules）
 # export OPENGREP_BIN=/path/to/opengrep
-# export SEMGREP_RULES_PATH=/path/to/semgrep-rules
-# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`，SSE 订阅 `/scan/events`，简易页面 `/scan/dashboard`
+# export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/semgrep-rules
+# 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/semgrep-rules
+# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（支持持久化 JSONL 读取与过滤），SSE `/scan/events`，Dashboard `/scan/dashboard`（历史+实时、过滤、详情）
 # 如果希望 MCP 扫描结果自动写入 Web 存储，可设置：
 # export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest
 # 如需持久化扫描结果到文件（JSON Lines），可设置：
 # export SCAN_STORE_PATH=/tmp/scan_results.jsonl
-# 如需保护 ingest 接口，开启 token：
+# 如需保护 ingest 接口，开启 token（请求头需携带 Authorization: Bearer <token> 或 x-scan-token）：
 # export SCAN_INGEST_TOKEN=your_token  # MCP 端同样需设置该变量以通过校验
 ```
 
@@ -117,15 +136,15 @@ GitAI 提供以下 MCP Tools：
 | `scan_current_change`         | 扫描代码片段的安全漏洞 | < 50ms   |
 | `analyze_project_impact`      | 分析文件变更的影响范围 | < 500ms  |
 | `check_requirement_alignment` | 验证代码与需求的对齐性 | < 200ms  |
-| `get_architecture_summary`    | 获取项目架构依赖摘要   | < 100ms  |
+| `get_architecture_summary`    | 获取项目架构依赖摘要（auto 扫描 Rust/JS/TS/Python/Java，git 变更可控 `--include-git-changes`） | < 100ms  |
 
-## 📚 开发路线图
+## 📚 开发路线图（进度）
 
-- [x] **Sprint 1**: 基础架构与 MCP 协议（Week 1-3）
-- [ ] **Sprint 2**: AST 解析与依赖图构建（Week 4-7）
-- [ ] **Sprint 3**: 安全扫描与并发优化（Week 8-11）
-- [ ] **Sprint 4**: Web 可视化与前端（Week 12-15）
-- [ ] **Sprint 5**: 文档与课程发布（Week 16-18）
+- [x] **Sprint 1**: 基础架构与 MCP 协议（Echo/Mock/Opengrep、CLI/Web 启动）
+- [x] **Sprint 2**: 依赖图与架构分析（ImpactAnalyzer、architecture_summary 自动解析多语言 + git 变更开关）
+- [x] **Sprint 3**: 安全扫描增强（semgrep-rules 接入、ingest 鉴权、持久化存储/过滤）
+- [x] **Sprint 4**: Web 可视化（Dashboard 历史+实时、过滤、详情、SSE）
+- [x] **Sprint 5**: 文档同步（贡献指南、课程对照、规范补充）
 
 ## 🎯 质量标准
 

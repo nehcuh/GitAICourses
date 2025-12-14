@@ -2,14 +2,42 @@ use petgraph::graph::NodeIndex;
 use petgraph::visit::{Dfs, Reversed};
 use petgraph::Graph;
 use std::collections::HashMap;
+use serde::Serialize;
 
 pub type NodeId = String;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImpactResult {
     pub target: NodeId,
     pub downstream: Vec<NodeId>,
     pub upstream: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceEdge {
+    pub from: NodeId,
+    pub to: NodeId,
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceGraph {
+    pub edges: Vec<SourceEdge>,
+}
+
+impl SourceGraph {
+    pub fn new() -> Self {
+        Self { edges: Vec::new() }
+    }
+
+    pub fn add_edge(&mut self, from: impl Into<NodeId>, to: impl Into<NodeId>) {
+        self.edges.push(SourceEdge { from: from.into(), to: to.into() });
+    }
+}
+
+impl Default for SourceGraph {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// 依赖影响分析器（内存图）。
@@ -73,6 +101,15 @@ impl Default for ImpactAnalyzer {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 将 SourceGraph 转换为 ImpactAnalyzer。
+pub fn build_analyzer(graph: &SourceGraph) -> ImpactAnalyzer {
+    let mut analyzer = ImpactAnalyzer::new();
+    for edge in &graph.edges {
+        analyzer.add_dependency(&edge.from, &edge.to);
+    }
+    analyzer
 }
 
 #[cfg(test)]
