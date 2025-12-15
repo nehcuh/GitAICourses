@@ -9,4 +9,4 @@ pub mod architecture;
 // 重新导出常用工具
 pub use echo::EchoTool;
 pub use mock_scan::MockScanTool;
-pub use architecture::ArchitectureTool;
+pub use architecture::{ArchitectureTool, ArchitectureGraphTool};

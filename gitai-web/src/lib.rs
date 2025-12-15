@@ -16,7 +16,7 @@ use std::{
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
-use tracing::{info, instrument};
+use tracing::{info, instrument, warn};
 use serde_json::json;
 
 use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
@@ -536,7 +536,13 @@ async fn read_persisted(path: &PathBuf) -> Vec<Vulnerability> {
     match tokio::fs::read_to_string(path).await {
         Ok(content) => content
             .lines()
-            .filter_map(|line| serde_json::from_str::<Vulnerability>(line).ok())
+            .filter_map(|line| match serde_json::from_str::<Vulnerability>(line) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warn!("Skip corrupted persisted line: {}", e);
+                    None
+                }
+            })
             .collect(),
         Err(_) => Vec::new(),
     }

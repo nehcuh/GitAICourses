@@ -523,7 +523,7 @@ async fn test_architecture_tool_auto_python_and_java() {
     std::fs::write(root.join("src/main.py"), "from . import util").unwrap();
     std::fs::write(root.join("src/util.py"), "from . import helpers").unwrap();
     std::fs::write(root.join("src/helpers.py"), "# helper").unwrap();
-    std::fs::write(root.join("src/com/demo/Main.java"), "import com.demo.Util; class Main {}").unwrap();
+    std::fs::write(root.join("src/com/demo/Main.java"), "import com.demo.*; class Main {}").unwrap();
     std::fs::write(root.join("src/com/demo/Util.java"), "public class Util {}").unwrap();
 
     let params = json!({

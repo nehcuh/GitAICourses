@@ -412,13 +412,14 @@ fn resolve_py_module(module: &str, import_name: Option<&str>, parent: &Path, roo
 
     for cand in candidates {
         let abs = root.join(&cand);
-        if abs.exists()
-            && let Ok(rel) = abs.strip_prefix(root) {
+        if abs.exists() {
+            if let Ok(rel) = abs.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if known.contains(&rel_str) {
                     return Some(rel_str);
                 }
             }
+        }
     }
     None
 }
@@ -442,6 +443,15 @@ fn parse_java_dependencies(content: &str, root: &Path, known: &HashSet<String>) 
                 .next()
                 .unwrap_or("")
                 .trim();
+            if module.ends_with(".*") {
+                let prefix = format!("src/{}", module.trim_end_matches(".*").replace('.', "/"));
+                for k in known {
+                    if k.starts_with(&prefix) {
+                        deps.insert(k.clone());
+                    }
+                }
+                continue;
+            }
             if let Some(resolved) = resolve_java_import(module, root, known) {
                 deps.insert(resolved);
             }
@@ -527,6 +537,7 @@ fn resolve_relative_js(import_path: &str, parent: &Path, root: &Path, known: &Ha
 }
 
 fn discover_git_changes(root: &str) -> Vec<String> {
+    let root_path = PathBuf::from(root);
     let output = Command::new("git")
         .current_dir(root)
         .arg("status")
@@ -538,17 +549,27 @@ fn discover_git_changes(root: &str) -> Vec<String> {
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .filter_map(|line| {
-                    // format: XY <path>
-                    if line.len() > 3 {
-                        let path = line[3..].trim();
-                        if path.ends_with('/') {
-                            None
-                        } else {
-                            Some(path.to_string())
-                        }
-                    } else {
-                        None
+                    if line.len() <= 3 {
+                        return None;
                     }
+                    let status = &line[..2];
+                    if status.starts_with('D') {
+                        return None;
+                    }
+                    let mut path_part = line[3..].trim();
+                    if let Some(idx) = path_part.rfind(" -> ") {
+                        path_part = &path_part[idx + 4..];
+                    }
+                    if path_part.ends_with('/') {
+                        return None;
+                    }
+                    let candidate = root_path.join(path_part);
+                    if candidate.is_file() {
+                        if let Ok(rel) = candidate.strip_prefix(&root_path) {
+                            return Some(rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                    None
                 })
                 .collect()
         }
