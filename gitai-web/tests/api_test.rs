@@ -79,6 +79,33 @@ async fn list_results_respects_paging() {
 }
 
 #[tokio::test]
+async fn list_results_requires_auth_when_token_set() {
+    let store = ScanStore::default();
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store,
+        ingest_token: Some("secret".into()),
+    };
+    let app = router(state);
+
+    let unauthorized = app
+        .clone()
+        .oneshot(Request::builder().uri("/scan/results").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = app
+        .oneshot(
+            Request::builder().uri("/scan/results?auth=secret").body(Body::empty()).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn ingest_scan_requires_token() {
     let store = ScanStore::default();
     let state = AppState {

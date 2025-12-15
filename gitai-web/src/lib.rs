@@ -17,8 +17,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
 use tracing::{info, instrument, warn};
-use serde_json::json;
-use serde_json::Value;
+use serde_json::{json, Value};
 use gitai_core::{SourceEdge, SourceGraph};
 
 use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
@@ -77,6 +76,11 @@ async fn list_results(
     State(state): State<AppState>,
     Query(paging): Query<PagingParams>,
 ) -> Response {
+    if let Some(token) = &state.ingest_token {
+        if !verify_auth(&paging.auth, token) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+        }
+    }
     let findings = state.store.list().await;
     let filtered = filter_findings(findings, &paging);
     let total = filtered.len();
@@ -107,6 +111,7 @@ struct PagingParams {
     severity: Option<String>,
     path: Option<String>,
     q: Option<String>,
+    auth: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +200,13 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn verify_auth(provided: &Option<String>, expected: &str) -> bool {
+    match provided {
+        Some(token) => token == expected,
+        None => false,
+    }
+}
+
 #[derive(Deserialize)]
 struct ArchGraphRequest {
     edges: Option<Vec<SourceEdge>>,
@@ -210,10 +222,17 @@ struct ArchFile {
 // 返回简单的节点/边 JSON，用于前端可视化。
 async fn arch_graph(Json(req): Json<Value>) -> Response {
     let parsed: Result<ArchGraphRequest, _> = serde_json::from_value(req.clone());
-    if parsed.is_err() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid payload"}))).into_response();
-    }
-    let parsed = parsed.unwrap();
+    let parsed = match parsed {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error=%e, "invalid arch_graph payload");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid payload","detail": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
     let mut graph = SourceGraph::new();
     if let Some(edges) = parsed.edges {
         for e in edges {
@@ -423,6 +442,7 @@ fn filter_findings(data: Vec<Vulnerability>, params: &PagingParams) -> Vec<Vulne
 async fn scan_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, std::io::Error>>> {
+    // SSE 暂不鉴权，如需保护请前置代理或添加 token 检查
     let stream = state.store.subscribe().map(|vulns| {
         let payload = serde_json::to_string(&vulns).unwrap_or_else(|_| "[]".to_string());
         Ok(Event::default().data(payload))
