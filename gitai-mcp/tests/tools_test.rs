@@ -506,6 +506,39 @@ async fn test_architecture_tool_auto_js_ts() {
 }
 
 #[tokio::test]
+async fn test_architecture_graph_tool() {
+    let mut server = McpServer::with_default_config();
+    server.tool_registry_mut().register(Arc::new(ArchitectureGraphTool::new())).unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "architecture_graph",
+        "arguments": {
+            "edges": [
+                {"from":"A","to":"B"},
+                {"from":"B","to":"C"}
+            ]
+        }
+    });
+    let request = Request::new(14, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let text = match &call_result.content[0] {
+        ToolContent::Text { text } => text.clone(),
+        _ => String::new(),
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let nodes = json.get("nodes").and_then(|v| v.as_array()).unwrap();
+    assert!(nodes.iter().any(|n| n.as_str() == Some("A")), "{text}");
+    assert!(nodes.iter().any(|n| n.as_str() == Some("C")), "{text}");
+}
+
+#[tokio::test]
 async fn test_architecture_tool_auto_python_and_java() {
     let mut server = McpServer::with_default_config();
     server

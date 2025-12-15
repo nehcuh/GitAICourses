@@ -30,6 +30,15 @@ struct ImpactRequest {
     include_git_changes: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct GraphRequest {
+    edges: Option<Vec<Edge>>,
+    files: Option<Vec<FileDeps>>,
+    auto: Option<bool>,
+    root: Option<String>,
+    include_git_changes: Option<bool>,
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 struct FileDeps {
     file: String,
@@ -37,6 +46,7 @@ struct FileDeps {
 }
 
 pub struct ArchitectureTool;
+pub struct ArchitectureGraphTool;
 
 impl ArchitectureTool {
     pub fn new() -> Self {
@@ -49,6 +59,18 @@ impl ArchitectureTool {
 }
 
 impl Default for ArchitectureTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArchitectureGraphTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for ArchitectureGraphTool {
     fn default() -> Self {
         Self::new()
     }
@@ -202,6 +224,108 @@ impl Tool for ArchitectureTool {
 
         Ok(CallToolResult::success(vec![ToolContent::text(
             serde_json::to_string_pretty(&payload).unwrap_or(summary),
+        )]))
+    }
+}
+
+#[async_trait]
+impl Tool for ArchitectureGraphTool {
+    fn info(&self) -> ToolInfo {
+        let mut props = std::collections::HashMap::new();
+        props.insert(
+            "edges".into(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "from": {"type": "string"}, "to": {"type": "string"} },
+                    "required": ["from","to"]
+                }
+            }),
+        );
+        props.insert(
+            "files".into(),
+            json!({
+                "type": "array",
+                "description": "Optional file-level deps: file -> deps[]",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string"},
+                        "deps": {"type": "array", "items": {"type":"string"}}
+                    },
+                    "required": ["file","deps"]
+                }
+            }),
+        );
+        props.insert(
+            "auto".into(),
+            json!({"type":"boolean","description":"Auto-discover deps from project (heuristic)"}),
+        );
+        props.insert(
+            "root".into(),
+            json!({"type":"string","description":"Project root for auto discovery (default: .)"}),
+        );
+        props.insert(
+            "include_git_changes".into(),
+            json!({"type":"boolean","description":"When auto is true, include git status files (default true)."}),
+        );
+
+        let input_schema = InputSchema::new("object").with_properties(props);
+        ToolInfo::new(
+            "architecture_graph",
+            "Returns dependency graph nodes/edges from provided or auto-discovered deps (heuristic).",
+            input_schema,
+        )
+    }
+
+    async fn call(&self, arguments: Option<Value>) -> Result<CallToolResult> {
+        let req: GraphRequest = serde_json::from_value(arguments.unwrap_or_default())
+            .map_err(|e| crate::error::McpError::InvalidParams(e.to_string()))?;
+
+        let mut graph = SourceGraph::new();
+        if let Some(edges) = req.edges {
+            for edge in edges {
+                graph.add_edge(edge.from, edge.to);
+            }
+        }
+        if let Some(files) = req.files {
+            for f in files {
+                for dep in f.deps {
+                    graph.add_edge(&f.file, dep);
+                }
+            }
+        }
+        let mut auto_files = Vec::new();
+        if req.auto.unwrap_or(false) {
+            let root = req.root.as_deref().unwrap_or(".");
+            auto_files = discover_rust_deps(root);
+            for f in &auto_files {
+                for dep in &f.deps {
+                    graph.add_edge(&f.file, dep);
+                }
+            }
+            if req.include_git_changes.unwrap_or(true) {
+                for ch in discover_git_changes(root) {
+                    graph.add_edge("git-changed", ch);
+                }
+            }
+        }
+
+        let mut nodes: HashSet<String> = HashSet::new();
+        for edge in &graph.edges {
+            nodes.insert(edge.from.clone());
+            nodes.insert(edge.to.clone());
+        }
+
+        let payload = json!({
+            "nodes": nodes.into_iter().collect::<Vec<_>>(),
+            "edges": graph.edges,
+            "auto_files": auto_files
+        });
+
+        Ok(CallToolResult::success(vec![ToolContent::text(
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string()),
         )]))
     }
 }

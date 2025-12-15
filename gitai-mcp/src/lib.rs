@@ -31,5 +31,5 @@ pub use tool::{
     CallToolParams, CallToolResult, InputSchema, ListToolsResult, Tool, ToolContent, ToolInfo,
     ToolRegistry,
 };
-pub use tools::{ArchitectureTool, EchoTool, MockScanTool};
+pub use tools::{ArchitectureGraphTool, ArchitectureTool, EchoTool, MockScanTool};
 pub use transport::StdioTransport;

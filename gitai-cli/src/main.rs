@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use gitai_mcp::{
-    handshake::ServerCapabilities, ArchitectureTool, EchoTool, McpServer, MockScanTool,
-    ServerConfig, ToolRegistry,
+    handshake::ServerCapabilities, ArchitectureGraphTool, ArchitectureTool, EchoTool, McpServer,
+    MockScanTool, ServerConfig, ToolRegistry,
 };
 use gitai_web::{serve as web_serve, AppState, ScanStore};
 use tracing::{error, info};
@@ -133,6 +133,7 @@ fn register_default_tools(registry: &mut ToolRegistry, include_git_changes: bool
     let mut arch = ArchitectureTool::new();
     arch.set_include_git_changes(include_git_changes);
     registry.register(Arc::new(arch))?;
+    registry.register(Arc::new(ArchitectureGraphTool::new()))?;
     Ok(())
 }
 

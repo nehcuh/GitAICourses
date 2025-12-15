@@ -13,7 +13,7 @@ pub struct ImpactResult {
     pub upstream: Vec<NodeId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SourceEdge {
     pub from: NodeId,
     pub to: NodeId,
