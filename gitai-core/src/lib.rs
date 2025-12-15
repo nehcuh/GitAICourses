@@ -2,7 +2,7 @@ use petgraph::graph::NodeIndex;
 use petgraph::visit::{Dfs, Reversed};
 use petgraph::Graph;
 use std::collections::HashMap;
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
 
 pub type NodeId = String;
 
@@ -13,7 +13,7 @@ pub struct ImpactResult {
     pub upstream: Vec<NodeId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceEdge {
     pub from: NodeId,
     pub to: NodeId,

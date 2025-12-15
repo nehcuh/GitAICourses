@@ -18,6 +18,8 @@ use tokio::sync::Mutex;
 use tokio_stream::{wrappers::WatchStream, StreamExt};
 use tracing::{info, instrument, warn};
 use serde_json::json;
+use serde_json::Value;
+use gitai_core::{SourceEdge, SourceGraph};
 
 use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
 
@@ -44,6 +46,8 @@ pub fn router(state: AppState) -> Router {
         .route("/scan/ingest", post(ingest_scan))
         .route("/scan/events", get(scan_events))
         .route("/scan/dashboard", get(scan_dashboard))
+        .route("/arch/graph", post(arch_graph))
+        .route("/arch/dashboard", get(arch_dashboard))
         .with_state(state)
 }
 
@@ -189,6 +193,111 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
         .get("x-scan-token")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
+}
+
+#[derive(Deserialize)]
+struct ArchGraphRequest {
+    edges: Option<Vec<SourceEdge>>,
+    files: Option<Vec<ArchFile>>,
+}
+
+#[derive(Deserialize)]
+struct ArchFile {
+    file: String,
+    deps: Vec<String>,
+}
+
+// 返回简单的节点/边 JSON，用于前端可视化。
+async fn arch_graph(Json(req): Json<Value>) -> Response {
+    let parsed: Result<ArchGraphRequest, _> = serde_json::from_value(req.clone());
+    if parsed.is_err() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid payload"}))).into_response();
+    }
+    let parsed = parsed.unwrap();
+    let mut graph = SourceGraph::new();
+    if let Some(edges) = parsed.edges {
+        for e in edges {
+            graph.add_edge(e.from, e.to);
+        }
+    }
+    if let Some(files) = parsed.files {
+        for f in files {
+            for dep in f.deps {
+                graph.add_edge(f.file.clone(), dep);
+            }
+        }
+    }
+    let nodes: Vec<String> = graph
+        .edges
+        .iter()
+        .flat_map(|e| vec![e.from.clone(), e.to.clone()])
+        .collect();
+    let payload = json!({
+        "nodes": nodes,
+        "edges": graph.edges
+    });
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+// 简易可视化页面，发送请求到 /arch/graph 并用 mermaid 渲染。
+async fn arch_dashboard() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang=\"en\">
+<head>
+  <meta charset=\"UTF-8\">
+  <title>GitAI Architecture Graph</title>
+  <style>
+    body { margin:0; font-family: \"Inter\", system-ui, -apple-system, sans-serif; background:#0f172a; color:#e5e7eb;}
+    header { padding:16px 20px; display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.04); position:sticky; top:0; }
+    h2 { margin:0; font-size:18px; }
+    main { padding: 18px 20px; }
+    textarea { width:100%; height:140px; background:#0b1220; color:#e5e7eb; border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:10px; }
+    button { margin-top:10px; padding:10px 12px; border:none; border-radius:10px; background:#22d3ee; color:#0b1220; font-weight:700; cursor:pointer; }
+    button:hover { opacity:0.9; }
+    #graph { margin-top:18px; padding:12px; background:#111827; border:1px solid rgba(255,255,255,0.08); border-radius:12px; white-space:pre; overflow:auto; min-height:200px; }
+    .muted { color:#94a3b8; font-size:12px; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <header><h2>Architecture Graph (Mermaid)</h2><span class=\"muted\">POST /arch/graph</span></header>
+  <main>
+    <textarea id=\"payload\">{ \"edges\": [ { \"from\": \"A\", \"to\": \"B\" }, { \"from\": \"B\", \"to\": \"C\" } ] }</textarea>
+    <button id=\"run\">Generate</button>
+    <div id=\"graph\"></div>
+    <div class=\"muted\">提示：仅做本地可视化，未做鉴权；生产环境请前置安全策略。</div>
+  </main>
+  <script type=\"module\">
+    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+    mermaid.initialize({ startOnLoad: false, theme: 'dark' });
+
+    const runBtn = document.getElementById('run');
+    const payloadEl = document.getElementById('payload');
+    const graphEl = document.getElementById('graph');
+
+    runBtn.onclick = async () => {
+      try {
+        const body = JSON.parse(payloadEl.value);
+        const res = await fetch('/arch/graph', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)});
+        const json = await res.json();
+        const edges = json.edges || [];
+        let mer = 'graph LR\\n';
+        edges.forEach(e => { mer += `  ${sanitize(e.from)} --> ${sanitize(e.to)}\\n`; });
+        graphEl.innerHTML = '<div class=\"mermaid\">'+mer+'</div>';
+        mermaid.run({ querySelector: '#graph .mermaid' });
+      } catch(err) {
+        graphEl.textContent = 'Error: '+err;
+      }
+    };
+
+    function sanitize(str) {
+      return (str || '').replace(/[^a-zA-Z0-9_]/g, '_');
+    }
+  </script>
+</body>
+</html>
+"#,
+    )
 }
 
 #[derive(Clone, Debug)]
