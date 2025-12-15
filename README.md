@@ -118,7 +118,7 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # export OPENGREP_BIN=/path/to/opengrep
 # export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/semgrep-rules
 # 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/semgrep-rules
-# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（支持持久化 JSONL 读取与过滤），SSE `/scan/events`，Dashboard `/scan/dashboard`（历史+实时、过滤、详情）
+# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（支持持久化 JSONL 读取与过滤；如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/scan/events`，Dashboard `/scan/dashboard`（历史+实时、过滤、详情），架构可视化 `/arch/graph` + `/arch/dashboard`（本地 mermaid 渲染）
 # 如果希望 MCP 扫描结果自动写入 Web 存储，可设置：
 # export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest
 # 如需持久化扫描结果到文件（JSON Lines），可设置：

@@ -7,7 +7,7 @@
 4. 调用工具：
    - `scan_opengrep`: 真实扫描/Mock，Webhook 写入 Web。
    - `architecture_summary`: auto 扫描多语言依赖、git 变更合并，输出影响范围。
-5. 查看结果：Web `/scan/results`，SSE `/scan/events`，Dashboard `/scan/dashboard`。
+5. 查看结果：Web `/scan/results`（如设置 `SCAN_INGEST_TOKEN` 需带 `auth`），SSE `/scan/events`，Dashboard `/scan/dashboard`，架构图 `/arch/dashboard`（调用 `/arch/graph` 渲染 mermaid）。
 
 ## 常见问题
 - 协议版本不匹配：已放宽握手，客户端任意版本可用（服务端返回自身版本）。
