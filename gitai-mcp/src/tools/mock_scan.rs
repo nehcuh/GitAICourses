@@ -21,7 +21,7 @@ pub struct MockScanTool;
 
 #[derive(Deserialize)]
 struct ScanRequest {
-    code: String,
+    code: Option<String>,
     path: Option<String>,
     scan_file: Option<bool>,
 }
@@ -46,7 +46,7 @@ impl Tool for MockScanTool {
             "code".to_string(),
             json!({
                 "type": "string",
-                "description": "Source code snippet to scan"
+                "description": "Source code snippet to scan (required unless scan_file=true)"
             }),
         );
         properties.insert(
@@ -65,9 +65,7 @@ impl Tool for MockScanTool {
             }),
         );
 
-        let input_schema = InputSchema::new("object")
-            .with_required(vec!["code".to_string()])
-            .with_properties(properties);
+        let input_schema = InputSchema::new("object").with_properties(properties);
 
         ToolInfo::new(
             "scan_opengrep",
@@ -82,7 +80,8 @@ impl Tool for MockScanTool {
             serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
 
         let scan_file = req.scan_file.unwrap_or(false);
-        let inputs = prepare_inputs(req.code, req.path, scan_file)?;
+        let code = req.code.unwrap_or_default();
+        let inputs = prepare_inputs(code, req.path, scan_file)?;
 
         let findings = tokio::task::spawn_blocking(move || scan_inputs(inputs))
             .await

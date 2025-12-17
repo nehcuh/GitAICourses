@@ -66,6 +66,7 @@ flowchart LR
 - 协议版本不匹配：服务端已放宽校验，客户端若提示版本不一致，确认 CLI 版本或显式设置 `--protocol-version=2024-11-05`。
 - ENV 缺失：真实扫描需 `OPENGREP_BIN`、规则目录（默认 `~/.cache/semgrep-rules`）；Webhook 需 `SCAN_WEBHOOK_URL`；架构/扫描鉴权分别用 `ARCH_TOKEN`、`SCAN_INGEST_TOKEN`。
 - 路径错误：MCP 配置中的 `command/args/cwd` 必须指向已编译的 `gitai-cli`；stdio 模式无需额外 socket。
+- `scan_opengrep` 调用提示：`code` 非空时直接扫描片段；如需读取文件/目录请设 `scan_file=true`，`code` 可为空但必须指定 `path`（文件或源代码目录）。
 - JSONL 持久化损坏：使用 `validate_jsonl` 工具检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH` 文件。
 
 #### MCP 配置示例（Cherry/Cursor）

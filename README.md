@@ -180,7 +180,7 @@ GitAI 提供以下 MCP Tools：
 | 工具名称               | 功能描述 | 输出 |
 | ---------------------- | -------- | ---- |
 | `echo`                 | 回显 `message`（调试/连通性测试） | Text |
-| `scan_opengrep`        | 扫描代码片段（优先 opengrep/semgrep-rules，失败回退 mock 关键词） | Text + JSON |
+| `scan_opengrep`        | 扫描代码片段（优先 opengrep/semgrep-rules，失败回退 mock 关键词；`scan_file=true` 且 `code` 为空时读取 `path` 文件/目录） | Text + JSON |
 | `architecture_summary` | 依赖影响摘要（支持 `edges/files` 输入，或 `auto=true` 自动扫描多语言依赖） | Text + JSON |
 | `architecture_graph`   | 依赖图构建（支持 `edges/files` 输入，或 `auto=true` 自动扫描） | Text + JSON |
 | `validate_jsonl`       | 校验 JSONL 文件（`scan`/`arch`/`any`） | Text + JSON |
