@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
+use tracing::{info, warn};
 
 use crate::error::{McpError, Result};
 
@@ -229,7 +231,9 @@ impl ToolRegistry {
 
     /// 列出所有工具
     pub fn list(&self) -> Vec<ToolInfo> {
-        self.tools.values().map(|tool| tool.info()).collect()
+        let mut tools: Vec<ToolInfo> = self.tools.values().map(|tool| tool.info()).collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        tools
     }
 
     /// 调用工具
@@ -251,7 +255,28 @@ impl ToolRegistry {
             .get(name)
             .ok_or_else(|| McpError::MethodNotFound(format!("Tool '{}' not found", name)))?;
 
-        tool.call(arguments).await
+        let started = Instant::now();
+        let result = tool.call(arguments).await;
+        let duration_ms = started.elapsed().as_millis();
+
+        match &result {
+            Ok(res) => {
+                let (truncated_reason, used_fallback) = inspect_tool_payload(&res.content);
+                info!(
+                    tool_name = name,
+                    duration_ms,
+                    is_error = res.is_error.unwrap_or(false),
+                    truncated_reason = truncated_reason.as_deref().unwrap_or(""),
+                    used_fallback,
+                    "tool call finished"
+                );
+            }
+            Err(err) => {
+                warn!(tool_name = name, duration_ms, error = %err, "tool call failed");
+            }
+        }
+
+        result
     }
 
     /// 获取已注册工具的数量
@@ -268,6 +293,47 @@ impl ToolRegistry {
 impl Default for ToolRegistry {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn inspect_tool_payload(contents: &[ToolContent]) -> (Option<String>, bool) {
+    let mut truncated_reason = None;
+    let mut used_fallback = false;
+
+    for content in contents {
+        let ToolContent::Text { text } = content else { continue };
+        let Ok(json) = serde_json::from_str::<Value>(text) else { continue };
+        if truncated_reason.is_none() {
+            if let Some(reason) = json
+                .pointer("/auto_summary/truncated_reason")
+                .and_then(Value::as_str)
+            {
+                truncated_reason = Some(reason.to_string());
+            } else if let Some(reason) = json.get("truncated_reason").and_then(Value::as_str) {
+                truncated_reason = Some(reason.to_string());
+            }
+        }
+        if !used_fallback && contains_fallback(&json) {
+            used_fallback = true;
+        }
+        if truncated_reason.is_some() && used_fallback {
+            break;
+        }
+    }
+
+    (truncated_reason, used_fallback)
+}
+
+fn contains_fallback(value: &Value) -> bool {
+    match value {
+        Value::Array(arr) => arr.iter().any(contains_fallback),
+        Value::Object(map) => {
+            if map.get("id").and_then(Value::as_str) == Some("SCAN_FALLBACK") {
+                return true;
+            }
+            map.values().any(contains_fallback)
+        }
+        _ => false,
     }
 }
 
@@ -457,6 +523,19 @@ mod tests {
         let result = registry.call("nonexistent", None).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), McpError::MethodNotFound(_)));
+    }
+
+    #[test]
+    fn test_inspect_tool_payload_extracts_truncated_and_fallback() {
+        let contents = vec![
+            ToolContent::text(r#"{"auto_summary":{"truncated_reason":"time_budget"},"ok":true}"#),
+            ToolContent::text(
+                r#"[{"id":"SCAN_FALLBACK","title":"fallback","severity":"Low","location":{"file":"a","line":1}}]"#,
+            ),
+        ];
+        let (reason, used_fallback) = inspect_tool_payload(&contents);
+        assert_eq!(reason.as_deref(), Some("time_budget"));
+        assert!(used_fallback);
     }
 
     #[test]

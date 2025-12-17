@@ -1,8 +1,8 @@
+use petgraph::Graph;
 use petgraph::graph::NodeIndex;
 use petgraph::visit::{Dfs, Reversed};
-use petgraph::Graph;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use serde::{Serialize, Deserialize};
 
 pub type NodeId = String;
 
@@ -30,7 +30,8 @@ impl SourceGraph {
     }
 
     pub fn add_edge(&mut self, from: impl Into<NodeId>, to: impl Into<NodeId>) {
-        self.edges.push(SourceEdge { from: from.into(), to: to.into() });
+        self.edges
+            .push(SourceEdge { from: from.into(), to: to.into() });
     }
 }
 
@@ -48,10 +49,7 @@ pub struct ImpactAnalyzer {
 
 impl ImpactAnalyzer {
     pub fn new() -> Self {
-        Self {
-            graph: Graph::new(),
-            index_map: HashMap::new(),
-        }
+        Self { graph: Graph::new(), index_map: HashMap::new() }
     }
 
     /// 添加依赖边：from -> to（from 依赖 to）。
@@ -89,11 +87,7 @@ impl ImpactAnalyzer {
             }
         }
 
-        Some(ImpactResult {
-            target: target.to_string(),
-            downstream,
-            upstream,
-        })
+        Some(ImpactResult { target: target.to_string(), downstream, upstream })
     }
 }
 

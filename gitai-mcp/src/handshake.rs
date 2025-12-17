@@ -192,8 +192,8 @@ mod tests {
     #[test]
     fn test_initialize_result_serialization() {
         let server_info = ServerInfo::new("GitAI-Server", "0.1.0");
-        let mut capabilities = ServerCapabilities::default();
-        capabilities.tools = Some(ToolsCapability::default());
+        let capabilities =
+            ServerCapabilities { tools: Some(ToolsCapability::default()), ..Default::default() };
 
         let result = InitializeResult::new("2024-11-05", server_info, capabilities);
 
@@ -205,8 +205,10 @@ mod tests {
 
     #[test]
     fn test_capabilities_with_tools() {
-        let mut caps = ServerCapabilities::default();
-        caps.tools = Some(ToolsCapability { list_changed: Some(true) });
+        let caps = ServerCapabilities {
+            tools: Some(ToolsCapability { list_changed: Some(true) }),
+            ..Default::default()
+        };
 
         let json = serde_json::to_value(&caps).unwrap();
         // 调试：打印 JSON 看实际结构
@@ -217,7 +219,7 @@ mod tests {
         assert!(json["tools"].is_object());
         // listChanged 应该存在且为 true
         if let Some(list_changed) = json["tools"]["listChanged"].as_bool() {
-            assert_eq!(list_changed, true);
+            assert!(list_changed);
         } else {
             panic!("listChanged field is missing or not a boolean: {:?}", json["tools"]);
         }

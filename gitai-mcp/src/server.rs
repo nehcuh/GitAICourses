@@ -7,11 +7,11 @@ use crate::{
     handshake::{
         InitializeParams, InitializeResult, ServerCapabilities, ServerInfo, ToolsCapability,
     },
-    protocol::{ErrorObject, Message, Notification, Request, Response},
+    protocol::{ErrorObject, Message, Notification, Request, RequestId, Response},
     tool::{CallToolParams, ListToolsResult, ToolRegistry},
     transport::StdioTransport,
 };
-use tracing::warn;
+use tracing::{info_span, warn};
 
 /// MCP 服务器状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,12 +136,18 @@ impl McpServer {
 
     /// 处理请求消息
     pub async fn handle_request(&mut self, request: Request) -> Result<Response> {
-        match request.method.as_str() {
+        let response = match request.method.as_str() {
             "initialize" => {
-                // 解析参数
                 let params: InitializeParams = match request.params {
-                    Some(ref value) => serde_json::from_value(value.clone())
-                        .map_err(|e| McpError::InvalidParams(e.to_string()))?,
+                    Some(ref value) => match serde_json::from_value(value.clone()) {
+                        Ok(params) => params,
+                        Err(e) => {
+                            return Ok(Response::error(
+                                request.id,
+                                ErrorObject::new(-32602, e.to_string()),
+                            ));
+                        }
+                    },
                     None => {
                         return Ok(Response::error(
                             request.id,
@@ -150,21 +156,19 @@ impl McpServer {
                     }
                 };
 
-                // 处理初始化
                 match self.handle_initialize(params) {
-                    Ok(result) => {
-                        let result_value = serde_json::to_value(result)
-                            .map_err(|e| McpError::SerializationError(e.to_string()))?;
-                        Ok(Response::success(request.id, result_value))
+                    Ok(result) => match serde_json::to_value(result) {
+                        Ok(result_value) => Response::success(request.id, result_value),
+                        Err(e) => {
+                            Response::error(request.id, ErrorObject::new(-32603, e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        Response::error(request.id, ErrorObject::new(e.error_code(), e.to_string()))
                     }
-                    Err(e) => Ok(Response::error(
-                        request.id,
-                        ErrorObject::new(e.error_code(), e.to_string()),
-                    )),
                 }
             }
             "tools/list" => {
-                // 检查服务器是否已初始化
                 if self.state != ServerState::Initialized {
                     return Ok(Response::error(
                         request.id,
@@ -172,15 +176,14 @@ impl McpServer {
                     ));
                 }
 
-                // 列出所有工具
                 let tools = self.tool_registry.list();
                 let result = ListToolsResult { tools };
-                let result_value = serde_json::to_value(result)
-                    .map_err(|e| McpError::SerializationError(e.to_string()))?;
-                Ok(Response::success(request.id, result_value))
+                match serde_json::to_value(result) {
+                    Ok(result_value) => Response::success(request.id, result_value),
+                    Err(e) => Response::error(request.id, ErrorObject::new(-32603, e.to_string())),
+                }
             }
             "tools/call" => {
-                // 检查服务器是否已初始化
                 if self.state != ServerState::Initialized {
                     return Ok(Response::error(
                         request.id,
@@ -188,10 +191,16 @@ impl McpServer {
                     ));
                 }
 
-                // 解析参数
                 let params: CallToolParams = match request.params {
-                    Some(ref value) => serde_json::from_value(value.clone())
-                        .map_err(|e| McpError::InvalidParams(e.to_string()))?,
+                    Some(ref value) => match serde_json::from_value(value.clone()) {
+                        Ok(params) => params,
+                        Err(e) => {
+                            return Ok(Response::error(
+                                request.id,
+                                ErrorObject::new(-32602, e.to_string()),
+                            ));
+                        }
+                    },
                     None => {
                         return Ok(Response::error(
                             request.id,
@@ -200,30 +209,40 @@ impl McpServer {
                     }
                 };
 
-                // 调用工具
+                let request_id = Self::format_request_id(&request.id);
+                let span =
+                    info_span!("tools.call", tool = params.name.as_str(), request_id = %request_id);
+                let _enter = span.enter();
+
                 match self
                     .tool_registry
                     .call(&params.name, params.arguments)
                     .await
                 {
-                    Ok(result) => {
-                        let result_value = serde_json::to_value(result)
-                            .map_err(|e| McpError::SerializationError(e.to_string()))?;
-                        Ok(Response::success(request.id, result_value))
+                    Ok(result) => match serde_json::to_value(result) {
+                        Ok(result_value) => Response::success(request.id, result_value),
+                        Err(e) => {
+                            Response::error(request.id, ErrorObject::new(-32603, e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        Response::error(request.id, ErrorObject::new(e.error_code(), e.to_string()))
                     }
-                    Err(e) => Ok(Response::error(
-                        request.id,
-                        ErrorObject::new(e.error_code(), e.to_string()),
-                    )),
                 }
             }
-            _ => {
-                // 未知方法
-                Ok(Response::error(
-                    request.id,
-                    ErrorObject::new(-32601, format!("Method not found: {}", request.method)),
-                ))
-            }
+            _ => Response::error(
+                request.id,
+                ErrorObject::new(-32601, format!("Method not found: {}", request.method)),
+            ),
+        };
+
+        Ok(response)
+    }
+
+    fn format_request_id(id: &RequestId) -> String {
+        match id {
+            RequestId::Number(n) => n.to_string(),
+            RequestId::String(s) => s.clone(),
         }
     }
 
@@ -250,7 +269,14 @@ impl McpServer {
 
     /// 运行服务器主循环（简化版，用于演示）
     pub async fn run_once(&mut self) -> Result<()> {
-        let message = self.read_message().await?;
+        let message = match self.read_message().await {
+            Ok(message) => message,
+            Err(McpError::ParseError(err)) => {
+                warn!(%err, "Failed to parse MCP message");
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
 
         match message {
             Message::Request(request) => {
@@ -258,11 +284,12 @@ impl McpServer {
                 self.write_message(&Message::Response(response)).await?;
             }
             Message::Notification(notification) => {
-                self.handle_notification(notification)?;
+                if let Err(err) = self.handle_notification(notification) {
+                    warn!(%err, "Failed to handle MCP notification");
+                }
             }
             Message::Response(_) => {
-                // 服务器不应该收到 Response
-                return Err(McpError::InvalidRequest("Unexpected response message".to_string()));
+                warn!("Ignoring unexpected response message");
             }
         }
 
@@ -378,6 +405,21 @@ mod tests {
             response.error.as_ref().unwrap().code,
             -32601 // Method not found
         );
+    }
+
+    #[tokio::test]
+    async fn test_tools_call_invalid_params_returns_error_response() {
+        let mut server = McpServer::with_default_config();
+
+        let client_info = ClientInfo::new("TestClient");
+        let init_params = InitializeParams::new("2024-11-05", client_info);
+        server.handle_initialize(init_params).unwrap();
+
+        let request = Request::new(1, "tools/call").with_params(serde_json::json!({"oops": true}));
+        let response = server.handle_request(request).await.unwrap();
+
+        assert!(response.is_error());
+        assert_eq!(response.error.as_ref().unwrap().code, -32602);
     }
 
     #[test]

@@ -100,19 +100,33 @@ pub architecture_violations: Vec<String>, // 违反的架构规则
 
 LLM 可调用的原子能力列表：
 
-1. scan_current_change(code: String, lang: String)
-   行为: 调用 Opengrep 扫描传入的代码片段。
-   返回: Vec<Vulnerability> 的 JSON 摘要。
+1. `echo(message: String)`
+   - 行为：回显 `message`，用于调试/连通性测试。
+   - 返回：Text（message）。
 
-2. analyze_project_impact(file_path: String)
-   行为: 基于 Tree-sitter 重新解析文件，更新内存图谱，计算影响路径。
-   返回: 文本化的影响描述 + 触发 Web 端 WebSocket 推送。
+2. `scan_opengrep(code: String, path?: String)`
+   - 行为：优先使用 opengrep/semgrep-rules 扫描代码片段；失败回退 mock 关键词规则
+     （`TODO/FIXME/password/api_key/token/secret/AKIA...`）。
+   - 返回：Text（人类可读摘要） + Text（JSON：`Vec<Vulnerability>`）。
 
-3. check_requirement_alignment(story_id: String, code: String)
-   行为: 拉取 Story 验收标准，进行简单的语义匹配（模拟）。
+3. `architecture_summary(...)`
+   - 行为：对 `target` 进行依赖影响分析。输入可提供 `edges`（from->to）或 `files`（file -> deps[]），
+     `target` 为分析起点；`changed_files` 可选用于逐项计算影响。
+   - 自动扫描：`auto: true` + `root` 可自动扫描多语言依赖（Rust/JS/TS/Python/Java），并可选自动收集
+     `git status --porcelain -uall` 的变更文件（`include_git_changes`，CLI：
+     `gitai-cli mcp --include-git-changes=false`）。
+   - 大仓库保护：`auto_limit`、`auto_max_file_bytes`、`auto_max_total_bytes`、`auto_max_parse_ms` 命中后仅返回
+     `auto_summary`（`auto_files=[]` 且 `auto_summary.truncated=true`），避免返回不完整图导致误判。
+   - 返回：Text（人类可读摘要） + Text（JSON：impact + auto_summary 等结构化数据）。
 
-4. get_architecture_summary()
-   行为: 返回项目核心模块依赖关系的文本摘要。输入可提供 `edges`（from->to）或 `files`（file -> deps[]），`target` 为分析起点；`auto: true` + `root` 可自动扫描代码（Rust: `mod`/`use crate::`；JS/TS: 相对 `import`/`require`；Python: `import`/`from`，覆盖 `src`/`src/main/python`；Java: `import`，覆盖 `src`/`src/main/java`/`src/test/java`），未传 `changed_files` 时默认使用 `git status --porcelain -uall` 作为变更列表（可通过 `include_git_changes=false` 关闭，CLI: `gitai-cli mcp --include-git-changes=false`），输出包含多目标 `impacts`。
+4. `architecture_graph(...)`
+   - 行为：返回依赖图（nodes/edges）。输入同上（`edges/files` 或 `auto` 自动扫描）。
+   - 大仓库保护：同 `architecture_summary`。
+   - 返回：Text（人类可读摘要） + Text（JSON：graph + auto_summary 等结构化数据）。
+
+5. `validate_jsonl(path: String, kind?: \"scan\"|\"arch\"|\"any\")`
+   - 行为：校验 JSONL 文件逐行 JSON，并按 `kind` 选择 schema hint（扫描结果/架构边/任意 JSON）。
+   - 返回：Text（人类可读摘要） + Text（JSON：统计 + 错误行明细）。
 
 ## 5. 工程限制与原则
 

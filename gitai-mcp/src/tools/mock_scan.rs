@@ -3,15 +3,28 @@
 use async_trait::async_trait;
 use gitai_scanner::{MockScanner, OpengrepScanner, ScannerError, Severity, Vulnerability};
 use reqwest::Client;
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    error::Result,
+    error::{McpError, Result},
     tool::{CallToolResult, InputSchema, Tool, ToolContent, ToolInfo},
 };
 
+const MAX_FINDINGS_IN_SUMMARY: usize = 20;
+const MAX_SCAN_FILES: usize = 200;
+const MAX_FILE_BYTES: u64 = 1 * 1024 * 1024; // 1MB per file
+const ALLOWED_EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "py", "java", "go"];
+
 pub struct MockScanTool;
+
+#[derive(Deserialize)]
+struct ScanRequest {
+    code: String,
+    path: Option<String>,
+    scan_file: Option<bool>,
+}
 
 impl MockScanTool {
     pub fn new() -> Self {
@@ -40,7 +53,15 @@ impl Tool for MockScanTool {
             "path".to_string(),
             json!({
                 "type": "string",
-                "description": "Optional file path for reporting"
+                "description": "Optional file path for reporting; when scan_file=true and code is empty, read from this file/dir."
+            }),
+        );
+        properties.insert(
+            "scan_file".to_string(),
+            json!({
+                "type": "boolean",
+                "description": "If true and code is empty, read from path (file or directory). When code is non-empty, scans code only.",
+                "default": false
             }),
         );
 
@@ -56,51 +77,44 @@ impl Tool for MockScanTool {
     }
 
     async fn call(&self, arguments: Option<Value>) -> Result<CallToolResult> {
-        let (code, path) = parse_args(arguments);
-        let findings: Vec<Vulnerability> = match OpengrepScanner::from_env()
-            .and_then(|scanner| scanner.scan_snippet(&code, path.as_deref().unwrap_or("snippet.rs")))
-        {
-            Ok(res) => res,
-            Err(err) => {
-                // 回退到 Mock 规则，并追加提示
-                let mut res = MockScanner::scan_snippet(&code, path.as_deref());
-                res.push(fallback_error(err, path.as_deref().unwrap_or("snippet.rs")));
-                res
-            }
-        };
+        let args = arguments.unwrap_or_else(|| json!({}));
+        let req: ScanRequest =
+            serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+
+        let scan_file = req.scan_file.unwrap_or(false);
+        let inputs = prepare_inputs(req.code, req.path, scan_file)?;
+
+        let findings = tokio::task::spawn_blocking(move || scan_inputs(inputs))
+            .await
+            .map_err(|e| McpError::InternalError(e.to_string()))?;
+
+        let files: Vec<String> = findings
+            .iter()
+            .map(|f| f.location.file.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let summary_text = format_scan_summary(&files, &findings);
         let json_text =
             serde_json::to_string_pretty(&findings).unwrap_or_else(|_| "[]".to_string());
 
         if let Ok(url) = std::env::var("SCAN_WEBHOOK_URL") {
-            let client = Client::new();
+            let token = std::env::var("SCAN_INGEST_TOKEN").ok();
             tokio::spawn(async move {
-                let _ = client
-                    .post(url)
-                    .json(&json!({ "findings": findings }))
-                    .send()
-                    .await;
+                let client = Client::new();
+                let mut req = client.post(url).json(&json!({ "findings": findings }));
+                if let Some(token) = token {
+                    req = req.bearer_auth(token);
+                }
+                let _ = req.send().await;
             });
         }
 
-        Ok(CallToolResult::success(vec![ToolContent::text(json_text)]))
+        Ok(CallToolResult::success(vec![
+            ToolContent::text(summary_text),
+            ToolContent::text(json_text),
+        ]))
     }
-}
-
-fn parse_args(args: Option<Value>) -> (String, Option<String>) {
-    let mut code = String::new();
-    let mut path = None;
-
-    if let Some(map) = args {
-        if let Some(c) = map.get("code").and_then(|v| v.as_str()) {
-            code = c.to_string();
-        }
-        path = map
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-    }
-
-    (code, path)
 }
 
 fn fallback_error(err: ScannerError, path: &str) -> Vulnerability {
@@ -110,9 +124,232 @@ fn fallback_error(err: ScannerError, path: &str) -> Vulnerability {
         title: "Opengrep unavailable, used mock rules".to_string(),
         description: format!("{}", err),
         remediation: "Set OPENGREP_BIN and SEMGREP_RULES_PATH to enable real scanning.".to_string(),
-        location: gitai_scanner::Location {
-            file: path.to_string(),
-            line: 1,
-        },
+        location: gitai_scanner::Location { file: path.to_string(), line: 1 },
+    }
+}
+
+fn prepare_inputs(
+    code: String,
+    path: Option<String>,
+    scan_file: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut inputs = Vec::new();
+    let code_trimmed = code.trim().to_string();
+    let path = path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+
+    if !code_trimmed.is_empty() || !scan_file {
+        if code_trimmed.is_empty() {
+            return Err(McpError::InvalidParams(
+                "code must be non-empty unless scan_file is true".to_string(),
+            ));
+        }
+        let scan_path = path.unwrap_or_else(|| "snippet.rs".to_string());
+        inputs.push((scan_path, code_trimmed));
+        return Ok(inputs);
+    }
+
+    let Some(path_str) = path else {
+        return Err(McpError::InvalidParams(
+            "when scan_file is true and code is empty, path must point to file/dir".to_string(),
+        ));
+    };
+    let path_buf = std::path::PathBuf::from(&path_str);
+    if !path_buf.exists() {
+        return Err(McpError::InvalidParams(format!("path does not exist: {path_str}")));
+    }
+    if path_buf.is_file() {
+        let content = std::fs::read_to_string(&path_buf)
+            .map_err(|e| McpError::InvalidParams(format!("failed to read file: {e}")))?;
+        if content.trim().is_empty() {
+            return Err(McpError::InvalidParams("file is empty".to_string()));
+        }
+        inputs.push((path_str, content));
+        return Ok(inputs);
+    }
+
+    // directory scan
+    let mut queue = vec![path_buf.clone()];
+    let mut count = 0usize;
+    while let Some(dir) = queue.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if count >= MAX_SCAN_FILES {
+                break;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                if should_ignore_dir(&path) {
+                    continue;
+                }
+                queue.push(path);
+                continue;
+            }
+            if !is_allowed_source(&path) {
+                continue;
+            }
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let content = match std::fs::read_to_string(&path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            if content.trim().is_empty() {
+                continue;
+            }
+            let rel = path.to_string_lossy().replace('\\', "/");
+            inputs.push((rel, content));
+            count += 1;
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(McpError::InvalidParams("no readable source files found in path".to_string()));
+    }
+    Ok(inputs)
+}
+
+fn scan_inputs(inputs: Vec<(String, String)>) -> Vec<Vulnerability> {
+    let mut findings = Vec::new();
+    for (path, code) in inputs {
+        let res =
+            OpengrepScanner::from_env().and_then(|scanner| scanner.scan_snippet(&code, &path));
+        match res {
+            Ok(mut v) => findings.append(&mut v),
+            Err(err) => {
+                let mut res = MockScanner::scan_snippet(&code, Some(&path));
+                res.push(fallback_error(err, &path));
+                findings.append(&mut res);
+            }
+        }
+    }
+    findings
+}
+
+fn is_allowed_source(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ALLOWED_EXTS.contains(&ext))
+        .unwrap_or(false)
+}
+
+fn should_ignore_dir(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| {
+            name.starts_with('.')
+                || name == "target"
+                || name == "node_modules"
+                || name == "dist"
+                || name == "build"
+                || name == "__pycache__"
+        })
+        .unwrap_or(false)
+}
+
+fn format_scan_summary(files: &[String], findings: &[Vulnerability]) -> String {
+    let mut critical = 0usize;
+    let mut high = 0usize;
+    let mut medium = 0usize;
+    let mut low = 0usize;
+    let mut used_fallback = false;
+
+    for f in findings {
+        if f.id == "SCAN_FALLBACK" {
+            used_fallback = true;
+        }
+        match f.severity {
+            Severity::Critical => critical += 1,
+            Severity::High => high += 1,
+            Severity::Medium => medium += 1,
+            Severity::Low => low += 1,
+        }
+    }
+
+    let total = findings.len();
+    let engine = if used_fallback { "mock（fallback）" } else { "opengrep" };
+    let file_label = if files.len() == 1 {
+        files.first().cloned().unwrap_or_default()
+    } else {
+        format!("{} files", files.len())
+    };
+
+    let mut lines = Vec::new();
+    lines.push("扫描结果（scan_opengrep）".to_string());
+    lines.push(format!("路径: {file_label}"));
+    lines.push(format!("引擎: {engine}"));
+    lines.push(format!(
+        "发现: {total}（Critical {critical} / High {high} / Medium {medium} / Low {low}）"
+    ));
+
+    if total == 0 {
+        lines.push("未发现问题。".to_string());
+        return lines.join("\n");
+    }
+
+    lines.push(String::new());
+    lines.push("明细（按严重度排序，最多展示 20 条）:".to_string());
+
+    let mut idx: Vec<usize> = (0..findings.len()).collect();
+    idx.sort_by_key(|&i| {
+        let f = &findings[i];
+        (severity_rank(&f.severity), &f.location.file, f.location.line, &f.id)
+    });
+
+    for &i in idx.iter().take(MAX_FINDINGS_IN_SUMMARY) {
+        let f = &findings[i];
+        lines.push(format!(
+            "- [{}] {} {} @ {}:{}",
+            severity_label(&f.severity),
+            f.id,
+            f.title,
+            f.location.file,
+            f.location.line
+        ));
+        if !f.remediation.is_empty() {
+            lines.push(format!("  建议: {}", f.remediation));
+        }
+    }
+
+    if total > MAX_FINDINGS_IN_SUMMARY {
+        lines.push(format!(
+            "… 省略 {} 条（原始 JSON 已作为第二段输出）。",
+            total - MAX_FINDINGS_IN_SUMMARY
+        ));
+    } else {
+        lines.push("原始 JSON 已作为第二段输出。".to_string());
+    }
+
+    if used_fallback {
+        lines.push(String::new());
+        lines.push("提示: 当前未启用 opengrep 真实扫描。".to_string());
+        lines.push("设置 OPENGREP_BIN 与 SEMGREP_RULES_PATH 可启用真实扫描。".to_string());
+    }
+
+    lines.join("\n")
+}
+
+fn severity_rank(sev: &Severity) -> u8 {
+    match sev {
+        Severity::Critical => 0,
+        Severity::High => 1,
+        Severity::Medium => 2,
+        Severity::Low => 3,
+    }
+}
+
+fn severity_label(sev: &Severity) -> &'static str {
+    match sev {
+        Severity::Critical => "Critical",
+        Severity::High => "High",
+        Severity::Medium => "Medium",
+        Severity::Low => "Low",
     }
 }

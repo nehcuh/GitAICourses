@@ -1,10 +1,12 @@
-// gitai-scanner 安全扫描集成测试
+use gitai_scanner::MockScanner;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn test_placeholder() {
-        // 占位符测试，将在实现扫描引擎后添加真实测试
-        assert!(true);
-    }
+#[test]
+fn scans_fixture_for_basic_secrets() {
+    let code = include_str!("fixtures/vulnerable.rs");
+    let findings = MockScanner::scan_snippet(code, Some("tests/fixtures/vulnerable.rs"));
+
+    assert!(findings.iter().any(|f| f.id == "G-003"), "expected API key detection");
+    assert!(findings.iter().any(|f| f.id == "G-002"), "expected password detection");
+    assert!(findings.iter().any(|f| f.id == "G-006"), "expected SQL string detection");
+    assert!(findings.iter().any(|f| f.id == "G-007"), "expected shell exec detection");
 }

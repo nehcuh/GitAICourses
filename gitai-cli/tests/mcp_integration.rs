@@ -1,4 +1,3 @@
-use assert_cmd::prelude::*;
 use gitai_mcp::Request;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
@@ -7,7 +6,7 @@ use std::process::{Command, Stdio};
 /// 通过 stdio 驱动 CLI mcp，验证 initialize -> tools/list -> tools/call echo 流程。
 #[test]
 fn mcp_stdio_roundtrip() {
-    let mut cmd = Command::cargo_bin("gitai-cli").expect("binary built");
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("gitai-cli"));
     cmd.arg("mcp");
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
 
@@ -57,9 +56,7 @@ fn write_message<T: serde::Serialize>(stdin: &mut impl Write, msg: &T) -> std::i
     stdin.flush()
 }
 
-fn read_message<T: serde::de::DeserializeOwned>(
-    reader: &mut impl BufRead,
-) -> std::io::Result<T> {
+fn read_message<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> std::io::Result<T> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let val = serde_json::from_str(&line).unwrap();

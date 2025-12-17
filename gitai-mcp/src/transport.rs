@@ -28,26 +28,31 @@ impl StdioTransport {
     ///
     /// 如果读取失败或 JSON 解析失败，返回错误
     pub async fn read_message(&mut self) -> Result<Message> {
-        let mut line = String::new();
+        loop {
+            let mut line = String::new();
 
-        // 读取一行
-        let bytes_read = self
-            .reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| McpError::IoError(format!("Failed to read line: {}", e)))?;
+            // 读取一行
+            let bytes_read = self
+                .reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| McpError::IoError(format!("Failed to read line: {}", e)))?;
 
-        // 检查是否到达 EOF
-        if bytes_read == 0 {
-            return Err(McpError::IoError("Unexpected EOF".to_string()));
+            // 检查是否到达 EOF
+            if bytes_read == 0 {
+                return Err(McpError::IoError("Unexpected EOF".to_string()));
+            }
+
+            // 移除换行符
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            // 解析 JSON
+            return serde_json::from_str(line)
+                .map_err(|e| McpError::ParseError(format!("Failed to parse JSON: {}", e)));
         }
-
-        // 移除换行符
-        let line = line.trim();
-
-        // 解析 JSON
-        serde_json::from_str(line)
-            .map_err(|e| McpError::ParseError(format!("Failed to parse JSON: {}", e)))
     }
 
     /// 向 stdout 写入一条消息
@@ -138,10 +143,7 @@ mod tests {
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> Poll<std::io::Result<()>> {
             if self.should_fail_read {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "Mock read failure",
-                )));
+                return Poll::Ready(Err(std::io::Error::other("Mock read failure")));
             }
 
             if self.read_pos >= self.input.len() {
@@ -164,10 +166,7 @@ mod tests {
             buf: &[u8],
         ) -> Poll<std::io::Result<usize>> {
             if self.should_fail_write {
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "Mock write failure",
-                )));
+                return Poll::Ready(Err(std::io::Error::other("Mock write failure")));
             }
 
             self.output.extend_from_slice(buf);
@@ -456,7 +455,7 @@ mod tests {
     #[tokio::test]
     async fn test_multiple_messages() {
         // 测试读取多条消息
-        let messages = vec![
+        let messages = [
             r#"{"jsonrpc":"2.0","id":1,"method":"first"}"#,
             r#"{"jsonrpc":"2.0","id":2,"method":"second"}"#,
             r#"{"jsonrpc":"2.0","method":"notification"}"#,

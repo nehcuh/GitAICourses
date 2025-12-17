@@ -22,6 +22,14 @@
 5. CLI 集成：解析 `--addr`，构造状态，启动 Web 服务。
 6. 单测：`/health` 200、提交扫描返回 Mock 漏洞、分页正确。
 
+## 从零到一实践步骤
+1) 启动 Web：`cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`。
+2) 健康检查：`curl http://127.0.0.1:8080/health` 应返回 200 JSON。
+3) 提交扫描：`curl -X POST http://127.0.0.1:8080/scan/submit -d '{"code":"let x=1;"}'`，再访问 `/scan/results` 查看落库结果。
+4) 开启 SSE：在浏览器或 `curl` 订阅 `/scan/events`，验证实时推送。
+5) 鉴权演练：设置 `export SCAN_INGEST_TOKEN=token`，重启后访问 `/scan/ingest` 需附带 `Authorization: Bearer token` 或 `x-scan-token: token`。
+6) 与 MCP 集成：配置 `SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest`，触发 `scan_opengrep` 工具，检查 Web 端是否收到。
+
 ## 🔗 代码落点
 - 路由/入口/测试：`gitai-web/src/lib.rs`
 - CLI 启动：`gitai-cli/src/main.rs`

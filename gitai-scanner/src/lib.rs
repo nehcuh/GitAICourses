@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -48,10 +49,7 @@ impl MockScanner {
                     title: "Found TODO/FIXME".to_string(),
                     description: "TODO/FIXME indicates unfinished work.".to_string(),
                     remediation: "Track the task or resolve before release.".to_string(),
-                    location: Location {
-                        file: file.clone(),
-                        line: line_no,
-                    },
+                    location: Location { file: file.clone(), line: line_no },
                 });
             }
 
@@ -64,10 +62,7 @@ impl MockScanner {
                         .to_string(),
                     remediation: "Move secrets to env vars or secret manager; rotate credentials."
                         .to_string(),
-                    location: Location {
-                        file: file.clone(),
-                        line: line_no,
-                    },
+                    location: Location { file: file.clone(), line: line_no },
                 });
             }
 
@@ -78,10 +73,7 @@ impl MockScanner {
                     title: "API key or token in code".to_string(),
                     description: "Detected api_key/apikey/token keyword in source.".to_string(),
                     remediation: "Store tokens in secrets manager; avoid hardcoding.".to_string(),
-                    location: Location {
-                        file: file.clone(),
-                        line: line_no,
-                    },
+                    location: Location { file: file.clone(), line: line_no },
                 });
             }
 
@@ -93,10 +85,7 @@ impl MockScanner {
                     description: "Found 'secret' keyword; ensure not hardcoded credentials."
                         .to_string(),
                     remediation: "Move secrets to secure storage and rotate them.".to_string(),
-                    location: Location {
-                        file: file.clone(),
-                        line: line_no,
-                    },
+                    location: Location { file: file.clone(), line: line_no },
                 });
             }
 
@@ -108,6 +97,34 @@ impl MockScanner {
                     description: "Found string resembling AWS access key (AKIA...).".to_string(),
                     remediation: "Revoke and rotate the key; use IAM roles or secret manager."
                         .to_string(),
+                    location: Location { file: file.clone(), line: line_no },
+                });
+            }
+
+            if lower.contains("select * from") {
+                findings.push(Vulnerability {
+                    id: "G-006".to_string(),
+                    severity: Severity::Medium,
+                    title: "Raw SQL string detected".to_string(),
+                    description:
+                        "Found a raw SQL query; string concatenation can enable SQL injection."
+                            .to_string(),
+                    remediation: "Use parameterized queries or query builders to avoid injection."
+                        .to_string(),
+                    location: Location { file: file.clone(), line: line_no },
+                });
+            }
+
+            if lower.contains("command::new(\"sh\"") || lower.contains("command::new(\"bash\"") {
+                findings.push(Vulnerability {
+                    id: "G-007".to_string(),
+                    severity: Severity::High,
+                    title: "Shell execution detected".to_string(),
+                    description: "Spawning a shell via Command::new may allow command injection."
+                        .to_string(),
+                    remediation:
+                        "Avoid shelling out or strictly validate inputs and use argv forms."
+                            .to_string(),
                     location: Location { file: file.clone(), line: line_no },
                 });
             }
@@ -138,6 +155,8 @@ pub enum ScannerError {
     RulesMissing(String),
     #[error("opengrep invocation failed: {0}")]
     CommandFailed(String),
+    #[error("command timed out after {0}ms")]
+    Timeout(u64),
     #[error("opengrep returned non-zero status: {0}")]
     NonZero(String),
     #[error("parse error: {0}")]
@@ -147,6 +166,43 @@ pub enum ScannerError {
 }
 
 pub type ScanResult<T> = Result<T, ScannerError>;
+
+const DEFAULT_OPENGREP_TIMEOUT_MS: u64 = 20_000;
+const OPENGREP_TIMEOUT_ENV: &str = "GITAI_OPENGREP_TIMEOUT_MS";
+const COMMAND_POLL_INTERVAL_MS: u64 = 10;
+
+fn opengrep_timeout() -> Duration {
+    let ms = std::env::var(OPENGREP_TIMEOUT_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_OPENGREP_TIMEOUT_MS);
+    Duration::from_millis(ms)
+}
+
+fn output_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if let Some(_status) = child.try_wait()? {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(COMMAND_POLL_INTERVAL_MS));
+    }
+
+    child.wait_with_output()
+}
 
 impl OpengrepScanner {
     pub fn new(bin: impl AsRef<Path>, rules: impl AsRef<Path>) -> ScanResult<Self> {
@@ -160,11 +216,7 @@ impl OpengrepScanner {
             return Err(ScannerError::RulesMissing(rules_path.display().to_string()));
         }
 
-        Ok(Self {
-            bin: bin_path,
-            rules: rules_path,
-            extra_args: Vec::new(),
-        })
+        Ok(Self { bin: bin_path, rules: rules_path, extra_args: Vec::new() })
     }
 
     pub fn from_env() -> ScanResult<Self> {
@@ -191,6 +243,15 @@ impl OpengrepScanner {
     }
 
     pub fn scan_snippet(&self, code: &str, path: &str) -> ScanResult<Vec<Vulnerability>> {
+        self.scan_snippet_with_timeout(code, path, opengrep_timeout())
+    }
+
+    pub fn scan_snippet_with_timeout(
+        &self,
+        code: &str,
+        path: &str,
+        timeout: Duration,
+    ) -> ScanResult<Vec<Vulnerability>> {
         let file = self.write_temp_file(code, path)?;
 
         let mut cmd = Command::new(&self.bin);
@@ -205,19 +266,22 @@ impl OpengrepScanner {
             cmd.arg(arg);
         }
 
-        let output = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| ScannerError::CommandFailed(e.to_string()))?;
+        let timeout_ms = timeout.as_millis() as u64;
+        let output = output_with_timeout(&mut cmd, timeout).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                ScannerError::Timeout(timeout_ms)
+            } else {
+                ScannerError::CommandFailed(e.to_string())
+            }
+        })?;
 
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr).to_string();
             return Err(ScannerError::NonZero(err));
         }
 
-        let parsed: SemgrepOutput =
-            serde_json::from_slice(&output.stdout).map_err(|e| ScannerError::Parse(e.to_string()))?;
+        let parsed: SemgrepOutput = serde_json::from_slice(&output.stdout)
+            .map_err(|e| ScannerError::Parse(e.to_string()))?;
 
         Ok(parsed
             .results
@@ -282,11 +346,7 @@ impl SemgrepFinding {
             description: self.check_id.clone(),
             remediation: "Review semgrep rule remediation guidance.".to_string(),
             location: Location {
-                file: if self.path.is_empty() {
-                    default_path.to_string()
-                } else {
-                    self.path
-                },
+                file: if self.path.is_empty() { default_path.to_string() } else { self.path },
                 line: self.start.line,
             },
         }
@@ -299,14 +359,23 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::process::Command;
+    use std::time::Duration;
 
     #[test]
     fn returns_sample_findings() {
         let code = "let password = \"123\"; // TODO: fix";
         let findings = MockScanner::scan_snippet(code, Some("main.rs"));
         assert_eq!(findings.len(), 2);
-        assert!(findings.iter().any(|f| f.id == "G-001" && f.location.line == 1));
-        assert!(findings.iter().any(|f| f.id == "G-002" && f.location.line == 1));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "G-001" && f.location.line == 1)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "G-002" && f.location.line == 1)
+        );
     }
 
     #[test]
@@ -316,8 +385,16 @@ mod tests {
         let access = "AKIA1234567890TEST";
         "#;
         let findings = MockScanner::scan_snippet(code, Some("main.rs"));
-        assert!(findings.iter().any(|f| f.id == "G-003" && f.location.line == 2));
-        assert!(findings.iter().any(|f| f.id == "G-005" && f.location.line == 3));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "G-003" && f.location.line == 2)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "G-005" && f.location.line == 3)
+        );
     }
 
     #[test]
@@ -360,5 +437,34 @@ JSON
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].id, "semgrep-rule");
         assert_eq!(findings[0].location.line, 2);
+    }
+
+    #[test]
+    fn opengrep_scanner_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("opengrep_sleep.sh");
+        let mut file = fs::File::create(&bin_path).unwrap();
+        writeln!(
+            file,
+            r#"#!/bin/sh
+exec sleep 5
+"#
+        )
+        .unwrap();
+        drop(file);
+        Command::new("chmod")
+            .arg("+x")
+            .arg(&bin_path)
+            .status()
+            .unwrap();
+
+        let rules = dir.path().join("rules");
+        fs::create_dir_all(&rules).unwrap();
+
+        let scanner = OpengrepScanner::new(&bin_path, &rules).expect("scanner from env");
+        let err = scanner
+            .scan_snippet_with_timeout("let x = 1;", "test.rs", Duration::from_millis(30))
+            .unwrap_err();
+        assert!(matches!(err, ScannerError::Timeout(_)));
     }
 }

@@ -118,25 +118,73 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # export OPENGREP_BIN=/path/to/opengrep
 # export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/semgrep-rules
 # 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/semgrep-rules
-# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（支持持久化 JSONL 读取与过滤；如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/scan/events`，Dashboard `/scan/dashboard`（历史+实时、过滤、详情），架构可视化 `/arch/graph` + `/arch/dashboard`（本地 mermaid 渲染）
+# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（支持持久化 JSONL 读取与过滤；如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/scan/events`，Dashboard `/scan/dashboard`（历史+实时、过滤、详情），架构可视化 `/arch/graph` + `/arch/dashboard`（本地 mermaid 渲染），架构 SSE `/arch/events`
 # 如果希望 MCP 扫描结果自动写入 Web 存储，可设置：
 # export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest
 # 如需持久化扫描结果到文件（JSON Lines），可设置：
 # export SCAN_STORE_PATH=/tmp/scan_results.jsonl
+# 如需持久化架构分析结果（JSON Lines），可设置：
+# export ARCH_STORE_PATH=/tmp/arch_graph.jsonl
+# 如需保护架构接口（/arch/graph, /arch/events），可设置：
+# export ARCH_TOKEN=your_token
 # 如需保护 ingest 接口，开启 token（请求头需携带 Authorization: Bearer <token> 或 x-scan-token）：
 # export SCAN_INGEST_TOKEN=your_token  # MCP 端同样需设置该变量以通过校验
+# 如需限制并发/速率（可选，0 或缺省为不限）：
+# export SCAN_CONCURRENCY_LIMIT=8
+# export ARCH_CONCURRENCY_LIMIT=4
+# export SCAN_RATE_LIMIT_PER_SEC=20
+# export ARCH_RATE_LIMIT_PER_SEC=10
+# 如需设置请求超时（毫秒，可选，0 或缺省为不限）：
+# export SCAN_TIMEOUT_MS=10000
+# export ARCH_TIMEOUT_MS=10000
+
+### AI 工作流示例（快速体验）
+
+> 需先启动 Web：`cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`，本地已安装 `curl`、`jq`。
+
+```bash
+# 生成变更列表 + architecture_summary 请求样例，提交一次漏洞扫描并拉取结果
+bash scripts/demo_workflow.sh
+# 查看仪表盘
+open http://127.0.0.1:8080/scan/dashboard
+open http://127.0.0.1:8080/arch/dashboard
+```
+
+脚本会：
+- 收集 `git status` 中的变更文件（缺省示例 `src/lib.rs`）。
+- 生成 `/tmp/arch_req.json` 作为 `architecture_summary` MCP 调用示例（自动解析、可选 git 变更）。
+- 通过 `/scan/submit` 触发一次扫描（若未配置 `OPENGREP_BIN` 会落回 mock）。
+- 读取 `/scan/results` 展示最新结果（若配置 `SCAN_INGEST_TOKEN` 会附带 `auth` 查询参数）。
+
+### 架构分析限流示例（避免超大仓库上下文）
+```json
+{
+  "name": "architecture_summary",
+  "arguments": {
+    "target": "app/main.py",
+    "auto": true,
+    "root": "/path/to/huge/repo",
+    "auto_limit": 300,          // 超过 300 个源码文件即截断，返回 auto_summary 而非全量 auto_files
+    "auto_max_file_bytes": 524288,
+    "auto_max_total_bytes": 16777216,
+    "auto_max_parse_ms": 5000,
+    "include_git_changes": false // 可关闭 git 变更收集
+  }
+}
 ```
 
 ## 🛠️ MCP 工具集
 
 GitAI 提供以下 MCP Tools：
 
-| 工具名称                      | 功能描述               | 响应时间 |
-| ----------------------------- | ---------------------- | -------- |
-| `scan_current_change`         | 扫描代码片段的安全漏洞 | < 50ms   |
-| `analyze_project_impact`      | 分析文件变更的影响范围 | < 500ms  |
-| `check_requirement_alignment` | 验证代码与需求的对齐性 | < 200ms  |
-| `get_architecture_summary`    | 获取项目架构依赖摘要（auto 扫描 Rust/JS/TS/Python/Java，git 变更可控 `--include-git-changes`） | < 100ms  |
+| 工具名称               | 功能描述 | 输出 |
+| ---------------------- | -------- | ---- |
+| `echo`                 | 回显 `message`（调试/连通性测试） | Text |
+| `scan_opengrep`        | 扫描代码片段（优先 opengrep/semgrep-rules，失败回退 mock 关键词） | Text + JSON |
+| `architecture_summary` | 依赖影响摘要（支持 `edges/files` 输入，或 `auto=true` 自动扫描多语言依赖） | Text + JSON |
+| `architecture_graph`   | 依赖图构建（支持 `edges/files` 输入，或 `auto=true` 自动扫描） | Text + JSON |
+| `validate_jsonl`       | 校验 JSONL 文件（`scan`/`arch`/`any`） | Text + JSON |
+| `suggest_fix`          | 基于扫描结果/可选代码片段/依赖上下文，生成 LLM 修复提示 | Text + JSON |
 
 ## 📚 开发路线图（进度）
 

@@ -1,26 +1,29 @@
 use axum::{
+    Json,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
-    response::{sse::Event, Html, IntoResponse, Response, Sse},
-    routing::{get, post, Router},
-    Json,
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response, Sse, sse::Event},
+    routing::{Router, get, post},
 };
-use futures::Stream;
+use futures::{Stream, StreamExt};
+use gitai_core::{SourceEdge, SourceGraph};
+use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
     net::SocketAddr,
     path::PathBuf,
-    time::Duration,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tokio_stream::{wrappers::WatchStream, StreamExt};
+use tokio_stream::{once, wrappers::WatchStream};
+use tower::limit::ConcurrencyLimitLayer;
 use tracing::{info, instrument, warn};
-use serde_json::{json, Value};
-use gitai_core::{SourceEdge, SourceGraph};
-
-use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
 
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -28,6 +31,14 @@ pub struct AppState {
     pub version: String,
     pub store: ScanStore,
     pub ingest_token: Option<String>,
+    pub arch_store: Option<ArchStore>,
+    pub arch_token: Option<String>,
+    pub scan_limit: Option<usize>,
+    pub arch_limit: Option<usize>,
+    pub scan_rate_limit: Option<u64>,
+    pub arch_rate_limit: Option<u64>,
+    pub scan_timeout_ms: Option<u64>,
+    pub arch_timeout_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -38,16 +49,42 @@ struct HealthResponse<'a> {
 }
 
 pub fn router(state: AppState) -> Router {
+    let scan_router = apply_timeout(
+        apply_rate_limit(
+            apply_limit(
+                Router::new()
+                    .route("/results", get(list_results))
+                    .route("/submit", post(submit_scan))
+                    .route("/ingest", post(ingest_scan))
+                    .route("/events", get(scan_events))
+                    .route("/dashboard", get(scan_dashboard)),
+                state.scan_limit,
+            ),
+            state.scan_rate_limit,
+        ),
+        state.scan_timeout_ms,
+    );
+
+    let arch_router = apply_timeout(
+        apply_rate_limit(
+            apply_limit(
+                Router::new()
+                    .route("/graph", post(arch_graph))
+                    .route("/events", get(arch_events))
+                    .route("/dashboard", get(arch_dashboard)),
+                state.arch_limit,
+            ),
+            state.arch_rate_limit,
+        ),
+        state.arch_timeout_ms,
+    );
+
     Router::new()
         .route("/health", get(health))
-        .route("/scan/results", get(list_results))
-        .route("/scan/submit", post(submit_scan))
-        .route("/scan/ingest", post(ingest_scan))
-        .route("/scan/events", get(scan_events))
-        .route("/scan/dashboard", get(scan_dashboard))
-        .route("/arch/graph", post(arch_graph))
-        .route("/arch/dashboard", get(arch_dashboard))
+        .nest("/scan", scan_router)
+        .nest("/arch", arch_router)
         .with_state(state)
+        .layer(middleware::from_fn(log_middleware))
 }
 
 #[instrument(skip(state))]
@@ -76,10 +113,10 @@ async fn list_results(
     State(state): State<AppState>,
     Query(paging): Query<PagingParams>,
 ) -> Response {
-    if let Some(token) = &state.ingest_token {
-        if !verify_auth(&paging.auth, token) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
-        }
+    if let Some(token) = &state.ingest_token
+        && !verify_auth(&paging.auth, token)
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
     let findings = state.store.list().await;
     let filtered = filter_findings(findings, &paging);
@@ -114,13 +151,138 @@ struct PagingParams {
     auth: Option<String>,
 }
 
+#[derive(Default, Deserialize, Debug, Clone)]
+struct AuthParam {
+    auth: Option<String>,
+}
+
+fn apply_limit<S>(router: Router<S>, limit: Option<usize>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    match limit {
+        Some(lim) if lim > 0 => router.layer(ConcurrencyLimitLayer::new(lim)),
+        _ => router,
+    }
+}
+
+fn apply_rate_limit<S>(router: Router<S>, per_sec: Option<u64>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    match per_sec {
+        Some(rps) if rps > 0 => {
+            let limiter = WindowRateLimiter::new(rps, Duration::from_secs(1));
+            router.layer(middleware::from_fn(move |req, next| {
+                let limiter = limiter.clone();
+                async move { rate_limit_middleware(req, next, limiter).await }
+            }))
+        }
+        _ => router,
+    }
+}
+
+fn apply_timeout<S>(router: Router<S>, timeout_ms: Option<u64>) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    match timeout_ms {
+        Some(ms) if ms > 0 => {
+            let duration = Duration::from_millis(ms);
+            router.layer(middleware::from_fn(move |req, next| async move {
+                timeout_middleware(req, next, duration).await
+            }))
+        }
+        _ => router,
+    }
+}
+
+#[derive(Clone)]
+struct WindowRateLimiter {
+    limit: u64,
+    window: Duration,
+    state: Arc<Mutex<WindowState>>,
+}
+
+#[derive(Debug)]
+struct WindowState {
+    start: std::time::Instant,
+    count: u64,
+}
+
+impl WindowRateLimiter {
+    fn new(limit: u64, window: Duration) -> Self {
+        Self {
+            limit,
+            window,
+            state: Arc::new(Mutex::new(WindowState { start: std::time::Instant::now(), count: 0 })),
+        }
+    }
+
+    async fn allow(&self) -> bool {
+        let mut state = self.state.lock().await;
+        let now = std::time::Instant::now();
+        if now.duration_since(state.start) >= self.window {
+            state.start = now;
+            state.count = 0;
+        }
+        if state.count < self.limit {
+            state.count += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+async fn rate_limit_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: Next,
+    limiter: WindowRateLimiter,
+) -> Response {
+    if limiter.allow().await {
+        next.run(req).await
+    } else {
+        (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":"rate_limited"}))).into_response()
+    }
+}
+
+async fn timeout_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: Next,
+    duration: Duration,
+) -> Response {
+    match tokio::time::timeout(duration, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error":"timeout","timeout_ms": duration.as_millis()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn log_middleware(req: axum::http::Request<axum::body::Body>, next: Next) -> Response {
+    let start = Instant::now();
+    let path = req.uri().path().to_string();
+    let method = req.method().to_string();
+    let resp = next.run(req).await;
+    let status = resp.status().as_u16();
+    let duration_ms = start.elapsed().as_millis();
+    info!(%method, %path, status, duration_ms, "http_request");
+    resp
+}
+
 #[derive(Deserialize)]
 struct IngestRequest {
     findings: Vec<Vulnerability>,
 }
 
 #[instrument(skip(req))]
-async fn submit_scan(State(state): State<AppState>, Json(req): Json<SubmitScanRequest>) -> Response {
+async fn submit_scan(
+    State(state): State<AppState>,
+    Json(req): Json<SubmitScanRequest>,
+) -> Response {
     let path = req.path.unwrap_or_else(|| "snippet.rs".into());
     let code = req.code;
 
@@ -149,7 +311,8 @@ async fn ingest_scan(
     if let Some(expected) = state.ingest_token.as_ref() {
         let provided = extract_token(&headers);
         if provided.as_deref() != Some(expected.as_str()) {
-            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
         }
     }
 
@@ -158,9 +321,7 @@ async fn ingest_scan(
 }
 
 fn scan_code(code: &str, path: &str) -> Vec<Vulnerability> {
-    match OpengrepScanner::from_env()
-        .and_then(|scanner| scanner.scan_snippet(code, path))
-    {
+    match OpengrepScanner::from_env().and_then(|scanner| scanner.scan_snippet(code, path)) {
         Ok(res) => res,
         Err(err) => {
             let mut res = MockScanner::scan_snippet(code, Some(path));
@@ -177,10 +338,7 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
         title: "Opengrep unavailable, used mock rules".to_string(),
         description: format!("{}", err),
         remediation: "Set OPENGREP_BIN and SEMGREP_RULES_PATH to enable real scanning.".to_string(),
-        location: gitai_scanner::Location {
-            file: path.to_string(),
-            line: 1,
-        },
+        location: gitai_scanner::Location { file: path.to_string(), line: 1 },
     }
 }
 
@@ -220,7 +378,23 @@ struct ArchFile {
 }
 
 // 返回简单的节点/边 JSON，用于前端可视化。
-async fn arch_graph(Json(req): Json<Value>) -> Response {
+async fn arch_graph(State(state): State<AppState>, Json(req): Json<Value>) -> Response {
+    if let Some(token) = &state.arch_token {
+        // 兼容 GET/POST，优先查询参数 auth
+        let auth = req
+            .get("auth")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                req.get("token")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            });
+        if !verify_auth(&auth, token) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
+        }
+    }
     let parsed: Result<ArchGraphRequest, _> = serde_json::from_value(req.clone());
     let parsed = match parsed {
         Ok(v) => v,
@@ -246,10 +420,15 @@ async fn arch_graph(Json(req): Json<Value>) -> Response {
             }
         }
     }
+    if let Some(store) = &state.arch_store {
+        store.set(graph.edges.clone()).await;
+    }
+    let mut seen = HashSet::new();
     let nodes: Vec<String> = graph
         .edges
         .iter()
         .flat_map(|e| vec![e.from.clone(), e.to.clone()])
+        .filter(|n| seen.insert(n.clone()))
         .collect();
     let payload = json!({
         "nodes": nodes,
@@ -363,9 +542,10 @@ impl ScanStore {
         }
 
         if let (Some(path), Some(tail)) = (self.persist_path.clone(), last)
-            && let Ok(encoded) = serde_json::to_vec(&tail) {
-                let _ = append_line(&path, &encoded).await;
-            }
+            && let Ok(encoded) = serde_json::to_vec(&tail)
+        {
+            let _ = append_line(&path, &encoded).await;
+        }
     }
 
     pub async fn list(&self) -> Vec<Vulnerability> {
@@ -403,6 +583,49 @@ impl Default for ScanStore {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ArchStore {
+    inner: Arc<Mutex<Vec<SourceEdge>>>,
+    watch: Arc<tokio::sync::watch::Sender<Vec<SourceEdge>>>,
+    persist_path: Option<PathBuf>,
+}
+
+impl ArchStore {
+    pub fn new(persist_path: Option<PathBuf>) -> Self {
+        let initial = persist_path
+            .as_ref()
+            .and_then(|p| read_persisted_edges(p).ok())
+            .unwrap_or_default();
+        let (tx, _rx) = tokio::sync::watch::channel(initial.clone());
+        Self { inner: Arc::new(Mutex::new(initial)), watch: Arc::new(tx), persist_path }
+    }
+
+    pub async fn set(&self, edges: Vec<SourceEdge>) {
+        let mut dedup = HashSet::new();
+        let mut unique = Vec::new();
+        for e in edges {
+            let key = format!("{}->{}", e.from, e.to);
+            if dedup.insert(key) {
+                unique.push(e);
+            }
+        }
+        {
+            let mut guard = self.inner.lock().await;
+            *guard = unique.clone();
+            let _ = self.watch.send(guard.clone());
+        }
+
+        if let (Some(path), Ok(encoded)) = (self.persist_path.clone(), serde_json::to_vec(&unique))
+        {
+            let _ = append_line(&path, &encoded).await;
+        }
+    }
+
+    pub fn subscribe(&self) -> WatchStream<Vec<SourceEdge>> {
+        WatchStream::new(self.watch.subscribe())
+    }
+}
+
 fn paginate(data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulnerability> {
     if offset >= data.len() {
         return Vec::new();
@@ -414,16 +637,18 @@ fn filter_findings(data: Vec<Vulnerability>, params: &PagingParams) -> Vec<Vulne
     data.into_iter()
         .filter(|f| {
             if let Some(sev) = &params.severity
-                && !format!("{:?}", f.severity).eq_ignore_ascii_case(sev) {
-                    return false;
-                }
+                && !format!("{:?}", f.severity).eq_ignore_ascii_case(sev)
+            {
+                return false;
+            }
             true
         })
         .filter(|f| {
             if let Some(p) = &params.path
-                && !f.location.file.contains(p) {
-                    return false;
-                }
+                && !f.location.file.contains(p)
+            {
+                return false;
+            }
             true
         })
         .filter(|f| {
@@ -448,7 +673,34 @@ async fn scan_events(
         Ok(Event::default().data(payload))
     });
 
-    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+    Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn arch_events(
+    State(state): State<AppState>,
+    Query(auth): Query<AuthParam>,
+) -> Sse<impl Stream<Item = Result<Event, std::io::Error>>> {
+    // SSE 暂不鉴权；生产环境请前置鉴权/限流
+    if let Some(token) = &state.arch_token
+        && !verify_auth(&auth.auth, token)
+    {
+        let stream: Pin<Box<dyn Stream<Item = Result<Event, std::io::Error>> + Send>> =
+            Box::pin(once(Ok(Event::default().data(r#"{"error":"unauthorized"}"#))));
+        return Sse::new(stream)
+            .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)));
+    }
+    type EventStream = Pin<Box<dyn Stream<Item = Result<Event, std::io::Error>> + Send>>;
+    let stream: EventStream = match &state.arch_store {
+        Some(store) => Box::pin(store.subscribe().map(|edges| {
+            let payload = serde_json::to_string(&edges).unwrap_or_else(|_| "[]".to_string());
+            Ok(Event::default().data(payload))
+        })),
+        None => Box::pin(once(Ok(Event::default().data("[]")))),
+    };
+
+    Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
 async fn scan_dashboard() -> Html<&'static str> {
@@ -677,6 +929,16 @@ async fn read_persisted(path: &PathBuf) -> Vec<Vulnerability> {
     }
 }
 
+fn read_persisted_edges(path: &PathBuf) -> std::io::Result<Vec<SourceEdge>> {
+    let content = std::fs::read_to_string(path)?;
+    for line in content.lines().rev() {
+        if let Ok(edges) = serde_json::from_str::<Vec<SourceEdge>>(line) {
+            return Ok(edges);
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// 启动 Axum Web 服务
 pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
@@ -700,6 +962,14 @@ mod tests {
             version: "0.1.0".to_string(),
             store: ScanStore::default(),
             ingest_token: None,
+            arch_store: None,
+            arch_token: None,
+            scan_limit: None,
+            arch_limit: None,
+            scan_rate_limit: None,
+            arch_rate_limit: None,
+            scan_timeout_ms: None,
+            arch_timeout_ms: None,
         };
         let app = router(state);
 

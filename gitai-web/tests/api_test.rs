@@ -2,7 +2,7 @@ use axum::{
     body::{self, Body},
     http::{Request, StatusCode},
 };
-use gitai_web::{router, AppState, ScanStore};
+use gitai_web::{AppState, ArchStore, ScanStore, router};
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -12,6 +12,14 @@ async fn submit_scan_returns_findings() {
         version: "0.1.0".into(),
         store: ScanStore::default(),
         ingest_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
     };
     let app = router(state);
 
@@ -62,16 +70,36 @@ async fn list_results_respects_paging() {
         ])
         .await;
 
-    let state = AppState { name: "web".into(), version: "0.1.0".into(), store, ingest_token: None };
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store,
+        ingest_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
     let app = router(state);
 
     let response = app
-        .oneshot(Request::builder().uri("/scan/results?offset=1&limit=1").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/scan/results?offset=1&limit=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let bytes = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let bytes = body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let arr = body.get("items").unwrap().as_array().unwrap();
     assert_eq!(arr.len(), 1);
@@ -86,19 +114,35 @@ async fn list_results_requires_auth_when_token_set() {
         version: "0.1.0".into(),
         store,
         ingest_token: Some("secret".into()),
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
     };
     let app = router(state);
 
     let unauthorized = app
         .clone()
-        .oneshot(Request::builder().uri("/scan/results").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/scan/results")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 
     let authorized = app
         .oneshot(
-            Request::builder().uri("/scan/results?auth=secret").body(Body::empty()).unwrap(),
+            Request::builder()
+                .uri("/scan/results?auth=secret")
+                .body(Body::empty())
+                .unwrap(),
         )
         .await
         .unwrap();
@@ -113,6 +157,14 @@ async fn ingest_scan_requires_token() {
         version: "0.1.0".into(),
         store,
         ingest_token: Some("secret".into()),
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
     };
     let app = router(state);
 
@@ -170,20 +222,135 @@ async fn list_results_reads_persisted_file() {
 
     // 新实例仅依赖持久化文件
     let store_cold = ScanStore::with_persistence(Some(path.clone()));
-    let state =
-        AppState { name: "web".into(), version: "0.1.0".into(), store: store_cold, ingest_token: None };
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: store_cold,
+        ingest_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
     let app = router(state);
 
     let response = app
-        .oneshot(Request::builder().uri("/scan/results").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/scan/results")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
-    let body = body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let items = json.get("items").and_then(|v| v.as_array()).unwrap();
     assert!(items.iter().any(|i| i.get("id") == Some(&"PERSIST".into())));
 
     let _ = tokio::fs::remove_file(path).await;
+}
+
+#[tokio::test]
+async fn arch_graph_persists_edges() {
+    let path = std::env::temp_dir().join(format!(
+        "arch_store_test_{}.jsonl",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    ));
+
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        arch_store: Some(ArchStore::new(Some(path.clone()))),
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let payload = r#"{"edges":[{"from":"A","to":"B"},{"from":"B","to":"C"}]}"#;
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/arch/graph")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let persisted = tokio::fs::read_to_string(&path).await.unwrap();
+    assert!(
+        persisted.contains("\"A\"") && persisted.contains("\"B\"") && persisted.contains("\"C\""),
+        "persisted edges should contain saved graph"
+    );
+
+    let _ = tokio::fs::remove_file(path).await;
+}
+
+#[tokio::test]
+async fn arch_graph_requires_auth_when_token_set() {
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        arch_store: None,
+        arch_token: Some("secret".into()),
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let payload = r#"{"edges":[{"from":"A","to":"B"}]}"#;
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/arch/graph")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/arch/graph")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"auth":"secret","edges":[{"from":"A","to":"B"}]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::OK);
 }

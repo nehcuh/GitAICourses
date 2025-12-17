@@ -53,5 +53,78 @@ flowchart LR
 - **前端路线**：Vue 3 + TypeScript + Vite，承载可视化与实时状态。
 
 ## 当前进展与下一步
-- 已完成：MCP 协议握手、工具注册、stdio 传输层（见近期 commits）。
-- 进行中/待办：AST 解析与依赖图构建、扩展安全扫描规则、Web 可视化与仪表盘、课程文档完善。
+- 已完成：MCP 协议握手、工具注册、stdio 传输层；多语言自动依赖解析 + 影响分析（Python 多名字/多级相对包、Java 通配/静态 import 覆盖）；Axum 仪表盘（历史+实时 SSE）、扫描/架构持久化与鉴权（ingest/arch token）、并发/速率/超时限制（`SCAN/ARCH_CONCURRENCY_LIMIT` + `SCAN/ARCH_RATE_LIMIT_PER_SEC` + `SCAN/ARCH_TIMEOUT_MS`）；基础请求日志（tracing）；Mermaid 架构可视化；AI 工作流示例脚本 `scripts/demo_workflow.sh`；架构图持久化 + SSE `/arch/events`；JSONL 校验工具；Mock 扫描新增 SQL 字符串/命令执行风险提示。
+- 进行中/待办：规则进一步拓展（弱口令、更多语言特征）、生产级治理补充熔断/超时/指标上报、课程文档持续对齐。
+
+### 短期待办（按优先级）
+- 扫描/架构结果持久化与 WS 推送：能力已上线，可补前端消费/缓存策略。
+- 生产级治理：入口已支持可选 token + 并发/速率/超时限制与请求日志，仍需评估熔断与基本指标（成功率/P99/拒绝率）。
+- 解析/规则增强：新增 SQL 字符串/Command shell 警示，继续扩展规则集（弱口令、更多框架特征）。
+- MCP 客户端指引：整理 Cherry/Cursor 配置模板与常见故障排查（协议版本告警、env 未设置、二进制路径错误）。
+
+### MCP 客户端排障（速查）
+- 协议版本不匹配：服务端已放宽校验，客户端若提示版本不一致，确认 CLI 版本或显式设置 `--protocol-version=2024-11-05`。
+- ENV 缺失：真实扫描需 `OPENGREP_BIN`、规则目录（默认 `~/.cache/semgrep-rules`）；Webhook 需 `SCAN_WEBHOOK_URL`；架构/扫描鉴权分别用 `ARCH_TOKEN`、`SCAN_INGEST_TOKEN`。
+- 路径错误：MCP 配置中的 `command/args/cwd` 必须指向已编译的 `gitai-cli`；stdio 模式无需额外 socket。
+- JSONL 持久化损坏：使用 `validate_jsonl` 工具检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH` 文件。
+
+#### MCP 配置示例（Cherry/Cursor）
+```json
+{
+  "mcpServers": {
+    "gitai": {
+      "command": "/path/to/gitai-cli",
+      "args": ["mcp", "--include-git-changes"],
+      "env": {
+        "cwd": "/your/repo",
+        "OPENGREP_BIN": "/Users/you/.cargo/bin/opengrep",
+        "SEMGREP_RULES_PATH": "/Users/you/.cache/semgrep-rules",
+        "SCAN_WEBHOOK_URL": "http://127.0.0.1:8080/scan/ingest",
+        "SCAN_INGEST_TOKEN": "secret_if_needed"
+      }
+    }
+  }
+}
+```
+
+### 生产治理提示
+- 保护接口：`SCAN_INGEST_TOKEN`（写入）、`ARCH_TOKEN`（架构读写）已支持；SSE 可由网关追加鉴权/限流。
+- 限流/熔断建议：
+  1) 入口 rate limit：如 Nginx/Traefik 按 IP/QPS 限制 `/scan/*`、`/arch/*`。
+  2) 负载兜底：Axum 层可补 Layer（如 `tower::limit`）限制并发与超时。
+  3) 持久化防护：定期用 `validate_jsonl` 校验 JSONL；文件损坏时自动跳过错误行。
+- 可观测性：推荐在部署侧增加请求日志与基本指标（成功率、P99 时延、拒绝率）。当前代码层仅打印日志，需由部署侧补齐。
+
+### 前端消费指南（SSE + REST）
+- 扫描实时流：前端可 `EventSource('/scan/events')` 订阅；若开启鉴权，在反向代理层增加 Header/token 校验。
+- 架构实时流：`EventSource('/arch/events?auth=<ARCH_TOKEN>')` 获取最新边集；渲染可用 Mermaid/Graphviz，接收数据即刻增量更新。
+- 历史/分页：`GET /scan/results?offset=&limit=&severity=&path=&q=`，如启用 token 追加 `auth=<SCAN_INGEST_TOKEN>`。
+- 持久化文件校验：如发现前端读取异常，可触发 MCP `validate_jsonl` 检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH`。
+
+#### 前端 JS 订阅示例
+```js
+// 扫描流
+const src = new EventSource('/scan/events');
+src.onmessage = (e) => {
+  const vulns = JSON.parse(e.data); // [{id, title, severity, location:{file,line}}]
+  renderVulns(vulns);
+};
+
+// 架构流（如开启 token）
+const arch = new EventSource('/arch/events?auth=YOUR_ARCH_TOKEN');
+arch.onmessage = (e) => {
+  const edges = JSON.parse(e.data); // [{from,to}]
+  renderGraph(edges);
+};
+
+// 分页查询示例
+async function loadPage(offset = 0, limit = 20, q = '') {
+  const res = await fetch(`/scan/results?offset=${offset}&limit=${limit}&q=${encodeURIComponent(q)}`);
+  const json = await res.json(); // { total, items: [...] }
+  renderList(json.items);
+}
+```
+
+### 生产治理提示
+- 保护接口：`SCAN_INGEST_TOKEN`（写入）、`ARCH_TOKEN`（架构读写）已支持；SSE 仍可选，建议在生产通过网关/代理加鉴权与限流。
+- 限流/熔断：后续在 Web 入口增加全局 rate limit 与异常熔断；当前可依赖反向代理或部署侧策略。

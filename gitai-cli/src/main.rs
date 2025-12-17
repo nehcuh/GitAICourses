@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use gitai_mcp::{
-    handshake::ServerCapabilities, ArchitectureGraphTool, ArchitectureTool, EchoTool, McpServer,
-    MockScanTool, ServerConfig, ToolRegistry,
+    ArchitectureGraphTool, ArchitectureTool, EchoTool, JsonlValidateTool, McpServer, MockScanTool,
+    ServerConfig, SuggestFixTool, ToolRegistry, handshake::ServerCapabilities,
 };
-use gitai_web::{serve as web_serve, AppState, ScanStore};
+use gitai_web::{AppState, ArchStore, ScanStore, serve as web_serve};
 use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -72,9 +72,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 name: "GitAI-Web".to_string(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 store: ScanStore::with_persistence(
-                    std::env::var("SCAN_STORE_PATH").ok().map(std::path::PathBuf::from),
+                    std::env::var("SCAN_STORE_PATH")
+                        .ok()
+                        .map(std::path::PathBuf::from),
                 ),
                 ingest_token: std::env::var("SCAN_INGEST_TOKEN").ok(),
+                arch_store: Some(ArchStore::new(
+                    std::env::var("ARCH_STORE_PATH")
+                        .ok()
+                        .map(std::path::PathBuf::from),
+                )),
+                arch_token: std::env::var("ARCH_TOKEN").ok(),
+                scan_limit: std::env::var("SCAN_CONCURRENCY_LIMIT")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+                arch_limit: std::env::var("ARCH_CONCURRENCY_LIMIT")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+                scan_rate_limit: std::env::var("SCAN_RATE_LIMIT_PER_SEC")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+                arch_rate_limit: std::env::var("ARCH_RATE_LIMIT_PER_SEC")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+                scan_timeout_ms: std::env::var("SCAN_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+                arch_timeout_ms: std::env::var("ARCH_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
             };
             web_serve(addr, state).await?;
         }
@@ -88,7 +114,10 @@ fn init_tracing(level: &str) -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|_| EnvFilter::try_new(level))
         .unwrap_or_else(|_| EnvFilter::new("info"));
 
-    fmt().with_env_filter(env_filter).with_writer(std::io::stderr).init();
+    fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .init();
     Ok(())
 }
 
@@ -127,13 +156,20 @@ async fn run_mcp(
     }
 }
 
-fn register_default_tools(registry: &mut ToolRegistry, include_git_changes: bool) -> gitai_mcp::Result<()> {
+fn register_default_tools(
+    registry: &mut ToolRegistry,
+    include_git_changes: bool,
+) -> gitai_mcp::Result<()> {
     registry.register(Arc::new(EchoTool::new()))?;
     registry.register(Arc::new(MockScanTool::new()))?;
+    registry.register(Arc::new(SuggestFixTool::new()))?;
+    registry.register(Arc::new(JsonlValidateTool::new()))?;
     let mut arch = ArchitectureTool::new();
     arch.set_include_git_changes(include_git_changes);
     registry.register(Arc::new(arch))?;
-    registry.register(Arc::new(ArchitectureGraphTool::new()))?;
+    let mut arch_graph = ArchitectureGraphTool::new();
+    arch_graph.set_include_git_changes(include_git_changes);
+    registry.register(Arc::new(arch_graph))?;
     Ok(())
 }
 

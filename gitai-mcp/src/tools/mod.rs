@@ -2,11 +2,15 @@
 //!
 //! 提供常用的工具实现。
 
-pub mod echo;
-pub mod mock_scan;
 pub mod architecture;
+pub mod echo;
+pub mod jsonl;
+pub mod mock_scan;
+pub mod suggest_fix;
 
 // 重新导出常用工具
+pub use architecture::{ArchitectureGraphTool, ArchitectureTool};
 pub use echo::EchoTool;
+pub use jsonl::JsonlValidateTool;
 pub use mock_scan::MockScanTool;
-pub use architecture::{ArchitectureTool, ArchitectureGraphTool};
+pub use suggest_fix::SuggestFixTool;

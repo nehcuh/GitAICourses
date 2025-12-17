@@ -2,8 +2,15 @@
 
 use gitai_mcp::*;
 use serde_json::json;
-use std::sync::Arc;
 use std::process::Command;
+use std::sync::Arc;
+
+fn text_at(call_result: &CallToolResult, idx: usize) -> &str {
+    match &call_result.content[idx] {
+        ToolContent::Text { text } => text,
+        _ => panic!("Expected Text content"),
+    }
+}
 
 #[tokio::test]
 async fn test_tools_list_request() {
@@ -211,6 +218,10 @@ async fn test_multiple_tools_registration() {
         .tool_registry_mut()
         .register(Arc::new(TestTool { name: "test2".to_string() }))
         .unwrap();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(SuggestFixTool::new()))
+        .unwrap();
 
     // 初始化服务器
     let client_info = ClientInfo::new("TestClient");
@@ -225,14 +236,15 @@ async fn test_multiple_tools_registration() {
     let result = response.result.unwrap();
     let tools_result: ListToolsResult = serde_json::from_value(result).unwrap();
 
-    // 验证有3个工具
-    assert_eq!(tools_result.tools.len(), 3);
+    // 验证有4个工具
+    assert_eq!(tools_result.tools.len(), 4);
 
     // 验证工具名称
     let tool_names: Vec<&str> = tools_result.tools.iter().map(|t| t.name.as_str()).collect();
     assert!(tool_names.contains(&"echo"));
     assert!(tool_names.contains(&"test1"));
     assert!(tool_names.contains(&"test2"));
+    assert!(tool_names.contains(&"suggest_fix"));
 }
 
 #[tokio::test]
@@ -272,6 +284,10 @@ async fn test_scan_opengrep_fallback_to_mock() {
         .tool_registry_mut()
         .register(Arc::new(MockScanTool::new()))
         .unwrap();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(SuggestFixTool::new()))
+        .unwrap();
 
     let client_info = ClientInfo::new("TestClient");
     let init_params = InitializeParams::new("2024-11-05", client_info);
@@ -287,14 +303,12 @@ async fn test_scan_opengrep_fallback_to_mock() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    assert!(text_at(&call_result, 0).contains("扫描结果"));
 
-    let output = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
-    let findings: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let output = text_at(&call_result, 1);
+    let findings: serde_json::Value = serde_json::from_str(output).unwrap();
     let arr = findings.as_array().unwrap();
-    assert!(!arr.is_empty());
     assert!(!arr.is_empty());
 }
 
@@ -346,12 +360,79 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
 
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let output = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
+    assert_eq!(call_result.content.len(), 2);
+    let output = text_at(&call_result, 1);
     assert!(output.contains("semgrep-rule"));
     assert!(output.contains("\"line\": 5"));
+}
+
+#[tokio::test]
+async fn test_scan_opengrep_reads_file_when_code_empty() {
+    unsafe {
+        std::env::remove_var("OPENGREP_BIN");
+        std::env::remove_var("SEMGREP_RULES_PATH");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("demo.rs");
+    std::fs::write(&file_path, r#"let password = "123"; // TODO"#).unwrap();
+
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(MockScanTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_opengrep",
+        "arguments": { "code": "", "path": file_path.to_string_lossy(), "scan_file": true }
+    });
+    let request = Request::new(20, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let findings: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
+    let arr = findings.as_array().unwrap();
+    assert!(!arr.is_empty());
+}
+
+#[tokio::test]
+async fn test_scan_opengrep_reads_directory() {
+    unsafe {
+        std::env::remove_var("OPENGREP_BIN");
+        std::env::remove_var("SEMGREP_RULES_PATH");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.rs"), "// TODO fix\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+    std::fs::write(dir.path().join("nested").join("b.py"), "token = 'abc'").unwrap();
+
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(MockScanTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_opengrep",
+        "arguments": { "code": "", "path": dir.path().to_string_lossy(), "scan_file": true }
+    });
+    let request = Request::new(21, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let findings: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
+    let arr = findings.as_array().unwrap();
+    assert!(!arr.is_empty());
 }
 
 #[tokio::test]
@@ -383,14 +464,19 @@ async fn test_architecture_tool() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let text = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
-    eprintln!("resp={text}");
-    assert!(text.contains("A"));
-    assert!(text.contains("B"));
-    assert!(text.contains("X"));
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let impacts = json.get("impacts").and_then(|v| v.as_array()).unwrap();
+    let a = impacts
+        .iter()
+        .find(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("A"))
+        .unwrap();
+    let upstream = a.get("upstream").and_then(|v| v.as_array()).unwrap();
+    let downstream = a.get("downstream").and_then(|v| v.as_array()).unwrap();
+    assert!(upstream.iter().any(|v| v.as_str() == Some("X")), "{text}");
+    assert!(downstream.iter().any(|v| v.as_str() == Some("B")), "{text}");
+    assert!(downstream.iter().any(|v| v.as_str() == Some("C")), "{text}");
 }
 
 #[tokio::test]
@@ -409,7 +495,11 @@ async fn test_architecture_tool_auto_rust() {
     let root = dir.path();
     std::fs::create_dir_all(root.join("src")).unwrap();
     // init git to let discover_git_changes pick up status
-    Command::new("git").arg("init").current_dir(root).output().unwrap();
+    Command::new("git")
+        .arg("init")
+        .current_dir(root)
+        .output()
+        .unwrap();
     std::fs::write(
         root.join("src/lib.rs"),
         r#"
@@ -436,25 +526,27 @@ async fn test_architecture_tool_auto_rust() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let text = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let impacts = json
-        .get("impacts")
-        .and_then(|v| v.as_array())
-        .unwrap();
+    let impacts = json.get("impacts").and_then(|v| v.as_array()).unwrap();
     let lib_imp = impacts
         .iter()
         .find(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/lib.rs"))
         .unwrap();
-    let downstream = lib_imp.get("downstream").and_then(|v| v.as_array()).unwrap();
+    let downstream = lib_imp
+        .get("downstream")
+        .and_then(|v| v.as_array())
+        .unwrap();
     assert!(downstream.iter().any(|v| v.as_str() == Some("src/a.rs")), "{text}");
     assert!(downstream.iter().any(|v| v.as_str() == Some("src/b.rs")), "{text}");
 
     // changed_files impact
-    assert!(impacts.iter().any(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/a.rs")));
+    assert!(
+        impacts
+            .iter()
+            .any(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/a.rs"))
+    );
 }
 
 #[tokio::test]
@@ -471,10 +563,18 @@ async fn test_architecture_tool_auto_js_ts() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    Command::new("git").arg("init").current_dir(root).output().unwrap();
+    Command::new("git")
+        .arg("init")
+        .current_dir(root)
+        .output()
+        .unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/index.ts"), r#"import util from "./util";"#).unwrap();
-    std::fs::write(root.join("src/util.ts"), r#"import { core } from "./core"; export default core;"#).unwrap();
+    std::fs::write(
+        root.join("src/util.ts"),
+        r#"import { core } from "./core"; export default core;"#,
+    )
+    .unwrap();
     std::fs::write(root.join("src/core.ts"), r#"export const core = 1;"#).unwrap();
 
     let params = json!({
@@ -490,17 +590,18 @@ async fn test_architecture_tool_auto_js_ts() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let text = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     let impacts = json.get("impacts").and_then(|v| v.as_array()).unwrap();
     let index_imp = impacts
         .iter()
         .find(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/index.ts"))
         .unwrap();
-    let downstream = index_imp.get("downstream").and_then(|v| v.as_array()).unwrap();
+    let downstream = index_imp
+        .get("downstream")
+        .and_then(|v| v.as_array())
+        .unwrap();
     assert!(downstream.iter().any(|v| v.as_str() == Some("src/util.ts")), "{text}");
     assert!(downstream.iter().any(|v| v.as_str() == Some("src/core.ts")), "{text}");
 }
@@ -508,7 +609,10 @@ async fn test_architecture_tool_auto_js_ts() {
 #[tokio::test]
 async fn test_architecture_graph_tool() {
     let mut server = McpServer::with_default_config();
-    server.tool_registry_mut().register(Arc::new(ArchitectureGraphTool::new())).unwrap();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureGraphTool::new()))
+        .unwrap();
 
     let client_info = ClientInfo::new("TestClient");
     let init_params = InitializeParams::new("2024-11-05", client_info);
@@ -528,14 +632,101 @@ async fn test_architecture_graph_tool() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let text = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     let nodes = json.get("nodes").and_then(|v| v.as_array()).unwrap();
     assert!(nodes.iter().any(|n| n.as_str() == Some("A")), "{text}");
     assert!(nodes.iter().any(|n| n.as_str() == Some("C")), "{text}");
+}
+
+#[tokio::test]
+async fn test_architecture_tool_respects_default_include_git_changes_flag() {
+    let mut server = McpServer::with_default_config();
+    let mut tool = ArchitectureTool::new();
+    tool.set_include_git_changes(false);
+    server.tool_registry_mut().register(Arc::new(tool)).unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    Command::new("git")
+        .arg("init")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn a() {}").unwrap();
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": {
+            "target": "src/lib.rs",
+            "auto": true,
+            "root": root.to_string_lossy()
+        }
+    });
+    let request = Request::new(18, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let impacts = json.get("impacts").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(impacts.len(), 1, "{text}");
+    assert_eq!(impacts[0].get("target").and_then(|v| v.as_str()), Some("src/lib.rs"), "{text}");
+}
+
+#[tokio::test]
+async fn test_architecture_graph_tool_respects_default_include_git_changes_flag() {
+    let mut server = McpServer::with_default_config();
+    let mut tool = ArchitectureGraphTool::new();
+    tool.set_include_git_changes(false);
+    server.tool_registry_mut().register(Arc::new(tool)).unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    Command::new("git")
+        .arg("init")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn a() {}").unwrap();
+
+    let params = json!({
+        "name": "architecture_graph",
+        "arguments": {
+            "auto": true,
+            "root": root.to_string_lossy()
+        }
+    });
+    let request = Request::new(19, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let edges = json.get("edges").and_then(|v| v.as_array()).unwrap();
+    assert!(
+        edges
+            .iter()
+            .all(|e| e.get("from").and_then(|v| v.as_str()) != Some("git-changed")),
+        "{text}"
+    );
 }
 
 #[tokio::test]
@@ -554,10 +745,16 @@ async fn test_architecture_tool_auto_python_and_java() {
     let root = dir.path();
     std::fs::create_dir_all(root.join("src/com/demo")).unwrap();
     std::fs::write(root.join("src/main.py"), "from . import util").unwrap();
-    std::fs::write(root.join("src/util.py"), "from . import helpers").unwrap();
+    std::fs::write(root.join("src/util.py"), "from .helpers import foo, bar").unwrap();
     std::fs::write(root.join("src/helpers.py"), "# helper").unwrap();
-    std::fs::write(root.join("src/com/demo/Main.java"), "import com.demo.*; class Main {}").unwrap();
+    std::fs::write(root.join("src/com/demo/Main.java"), "import com.demo.*; class Main {}")
+        .unwrap();
     std::fs::write(root.join("src/com/demo/Util.java"), "public class Util {}").unwrap();
+    std::fs::write(
+        root.join("src/com/demo/More.java"),
+        "import static com.demo.Util.*; class More {}",
+    )
+    .unwrap();
 
     let params = json!({
         "name": "architecture_summary",
@@ -574,24 +771,463 @@ async fn test_architecture_tool_auto_python_and_java() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let text = match &call_result.content[0] {
-        ToolContent::Text { text } => text.clone(),
-        _ => String::new(),
-    };
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     let impacts = json.get("impacts").and_then(|v| v.as_array()).unwrap();
     let main_imp = impacts
         .iter()
         .find(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/main.py"))
         .unwrap();
-    let downstream = main_imp.get("downstream").and_then(|v| v.as_array()).unwrap();
+    let downstream = main_imp
+        .get("downstream")
+        .and_then(|v| v.as_array())
+        .unwrap();
     assert!(downstream.iter().any(|v| v.as_str() == Some("src/util.py")), "{text}");
-    assert!(downstream.iter().any(|v| v.as_str() == Some("src/helpers.py")), "{text}");
+    assert!(
+        downstream
+            .iter()
+            .any(|v| v.as_str() == Some("src/helpers.py")),
+        "{text}"
+    );
     assert!(impacts.iter().any(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/com/demo/Main.java")));
     let main_java = impacts
         .iter()
         .find(|imp| imp.get("target").and_then(|v| v.as_str()) == Some("src/com/demo/Main.java"))
         .unwrap();
-    let down_java = main_java.get("downstream").and_then(|v| v.as_array()).unwrap();
-    assert!(down_java.iter().any(|v| v.as_str() == Some("src/com/demo/Util.java")), "{text}");
+    let down_java = main_java
+        .get("downstream")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert!(
+        down_java
+            .iter()
+            .any(|v| v.as_str() == Some("src/com/demo/Util.java")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn test_architecture_tool_ignores_virtualenv() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".venv/lib")).unwrap();
+    std::fs::write(root.join("src/main.py"), "import sys").unwrap();
+    std::fs::write(root.join(".venv/lib/ignore.py"), "from src import main").unwrap();
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": {
+            "target": "src/main.py",
+            "auto": true,
+            "include_git_changes": false,
+            "root": root.to_string_lossy()
+        }
+    });
+    let request = Request::new(16, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let files = json
+        .get("auto_files")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        files
+            .iter()
+            .any(|f| f.get("file").and_then(|v| v.as_str()) == Some("src/main.py")),
+        "{text}"
+    );
+    assert!(
+        files.iter().all(|f| !f
+            .get("file")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains(".venv")),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn test_architecture_tool_reports_large_repo_summary() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    for i in 0..5 {
+        std::fs::write(root.join("pkg").join(format!("file{i}.py")), "import os").unwrap();
+    }
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": {
+            "target": "pkg/file0.py",
+            "auto": true,
+            "root": root.to_string_lossy(),
+            "auto_limit": 3,
+            "include_git_changes": false
+        }
+    });
+    let request = Request::new(17, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let auto_summary = json.get("auto_summary").expect("{text}");
+    assert_eq!(auto_summary.get("limit").and_then(|v| v.as_u64()), Some(3), "{text}");
+    assert_eq!(auto_summary.get("truncated").and_then(|v| v.as_bool()), Some(true), "{text}");
+    assert_eq!(auto_summary.get("total_files").and_then(|v| v.as_u64()), Some(3), "{text}");
+    assert!(
+        auto_summary
+            .get("languages")
+            .and_then(|v| v.as_array())
+            .map(|arr| !arr.is_empty())
+            .unwrap_or(false),
+        "{text}"
+    );
+    assert!(
+        json.get("auto_files")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.is_empty())
+            .unwrap_or(false),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn test_architecture_tool_skips_large_files_by_max_file_bytes() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(root.join("pkg/a.py"), "from . import b\n").unwrap();
+    std::fs::write(root.join("pkg/b.py"), "x".repeat(1024)).unwrap();
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": {
+            "target": "pkg/a.py",
+            "auto": true,
+            "root": root.to_string_lossy(),
+            "auto_limit": 100,
+            "auto_max_file_bytes": 64,
+            "include_git_changes": false
+        }
+    });
+    let request = Request::new(36, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    let auto_summary = json
+        .get("auto_summary")
+        .and_then(|v| v.as_object())
+        .unwrap();
+    assert_eq!(
+        auto_summary
+            .get("skipped_large_files")
+            .and_then(|v| v.as_u64()),
+        Some(1),
+        "{text}"
+    );
+    assert_eq!(auto_summary.get("parsed_files").and_then(|v| v.as_u64()), Some(1), "{text}");
+    assert_eq!(auto_summary.get("truncated").and_then(|v| v.as_bool()), Some(false), "{text}");
+}
+
+#[tokio::test]
+async fn test_architecture_tool_truncates_by_max_total_bytes() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(root.join("pkg/a.py"), "x".repeat(50)).unwrap();
+    std::fs::write(root.join("pkg/b.py"), "y".repeat(50)).unwrap();
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": {
+            "target": "pkg/a.py",
+            "auto": true,
+            "root": root.to_string_lossy(),
+            "auto_limit": 100,
+            "auto_max_file_bytes": 60,
+            "auto_max_total_bytes": 60,
+            "include_git_changes": false
+        }
+    });
+    let request = Request::new(37, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+
+    let auto_summary = json
+        .get("auto_summary")
+        .and_then(|v| v.as_object())
+        .unwrap();
+    assert_eq!(auto_summary.get("truncated").and_then(|v| v.as_bool()), Some(true), "{text}");
+    assert_eq!(
+        auto_summary
+            .get("truncated_reason")
+            .and_then(|v| v.as_str()),
+        Some("max_total_bytes"),
+        "{text}"
+    );
+    let auto_files = json.get("auto_files").and_then(|v| v.as_array()).unwrap();
+    assert!(auto_files.is_empty(), "{text}");
+}
+
+#[tokio::test]
+async fn test_validate_jsonl_tool() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(JsonlValidateTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.jsonl");
+    std::fs::write(
+        &path,
+        r#"{"id":"X","severity":"Low","title":"ok","description":"","remediation":"","location":{"file":"a","line":1}}
+{"id": 1}
+"#,
+    )
+    .unwrap();
+
+    let params = json!({
+        "name": "validate_jsonl",
+        "arguments": {
+            "path": path.to_string_lossy(),
+            "kind": "scan"
+        }
+    });
+    let request = Request::new(30, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json.get("total").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(json.get("parsed").and_then(|v| v.as_u64()), Some(1));
+    let errors = json.get("errors").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(errors.len(), 1);
+}
+
+#[tokio::test]
+async fn test_echo_missing_message_returns_invalid_params() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(EchoTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "echo",
+        "arguments": {}
+    });
+    let request = Request::new(31, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_error());
+    assert_eq!(response.error.unwrap().code, -32602);
+}
+
+#[tokio::test]
+async fn test_scan_opengrep_empty_code_returns_invalid_params() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(MockScanTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_opengrep",
+        "arguments": { "code": "   " }
+    });
+    let request = Request::new(32, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_error());
+    assert_eq!(response.error.unwrap().code, -32602);
+}
+
+#[tokio::test]
+async fn test_architecture_summary_empty_target_returns_invalid_params() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "architecture_summary",
+        "arguments": { "target": "  " }
+    });
+    let request = Request::new(33, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_error());
+    assert_eq!(response.error.unwrap().code, -32602);
+}
+
+#[tokio::test]
+async fn test_validate_jsonl_invalid_kind_returns_invalid_params() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(JsonlValidateTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("items.jsonl");
+    std::fs::write(&path, r#"{"ok":true}"#).unwrap();
+
+    let params = json!({
+        "name": "validate_jsonl",
+        "arguments": {
+            "path": path.to_string_lossy(),
+            "kind": "nope"
+        }
+    });
+    let request = Request::new(34, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_error());
+    assert_eq!(response.error.unwrap().code, -32602);
+}
+
+#[tokio::test]
+async fn test_architecture_graph_auto_limit_zero_returns_invalid_params() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ArchitectureGraphTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "architecture_graph",
+        "arguments": { "auto": true, "root": ".", "auto_limit": 0 }
+    });
+    let request = Request::new(35, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_error());
+    assert_eq!(response.error.unwrap().code, -32602);
+}
+
+#[tokio::test]
+async fn test_suggest_fix_generates_prompt() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(SuggestFixTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "suggest_fix",
+        "arguments": {
+            "vulnerabilities": [{
+                "id": "RULE001",
+                "severity": "High",
+                "title": "Hardcoded password",
+                "description": "Hardcoded secret detected",
+                "remediation": "Move to secrets manager",
+                "location": {"file":"src/main.rs","line":10}
+            }],
+            "language": "rust",
+            "mode": "both"
+        }
+    });
+    let request = Request::new(41, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let prompt_json = text_at(&call_result, 1);
+    assert!(prompt_json.contains("RULE001"));
+    assert!(prompt_json.contains("prompt"));
 }
