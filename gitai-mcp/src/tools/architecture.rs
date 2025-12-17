@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use gitai_core::{ImpactResult, SourceGraph, build_analyzer};
+use gitai_core::{ImpactResult, SourceEdge, SourceGraph, build_analyzer};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ const COMMAND_POLL_INTERVAL_MS: u64 = 10;
 const DEFAULT_AUTO_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_AUTO_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_AUTO_MAX_PARSE_MS: u64 = 5_000;
+const ARCH_WEBHOOK_AUTH_ENV: &str = "ARCH_WEBHOOK_AUTH";
 
 fn ensure_non_empty(field: &str, value: &str) -> std::result::Result<(), McpError> {
     if value.trim().is_empty() {
@@ -480,6 +482,10 @@ impl Tool for ArchitectureTool {
                 "summary": summary
             });
 
+            if let Some(url) = std::env::var("ARCH_WEBHOOK_URL").ok() {
+                spawn_arch_webhook(url, graph.edges.clone());
+            }
+
             let json_text =
                 serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
             Ok::<(String, String), McpError>((summary, json_text))
@@ -686,6 +692,10 @@ impl Tool for ArchitectureGraphTool {
                 "auto_files": auto_files,
                 "auto_summary": auto_summary
             });
+
+            if let Some(url) = std::env::var("ARCH_WEBHOOK_URL").ok() {
+                spawn_arch_webhook(url, graph.edges.clone());
+            }
 
             let summary = format_graph_summary(&payload);
             let json_text =
@@ -1481,6 +1491,17 @@ fn format_architecture_summary(
     }
 
     lines.join("\n")
+}
+
+fn spawn_arch_webhook(url: String, edges: Vec<SourceEdge>) {
+    tokio::spawn(async move {
+        let client = Client::new();
+        let mut body = json!({ "edges": edges });
+        if let Ok(auth) = std::env::var(ARCH_WEBHOOK_AUTH_ENV) {
+            body["auth"] = json!(auth);
+        }
+        let _ = client.post(url).json(&body).send().await;
+    });
 }
 
 fn format_graph_summary(payload: &Value) -> String {

@@ -127,6 +127,9 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # export ARCH_STORE_PATH=/tmp/arch_graph.jsonl
 # 如需保护架构接口（/arch/graph, /arch/events），可设置：
 # export ARCH_TOKEN=your_token
+# 如需让 MCP 自动推送架构图到 Web（`/arch/graph`），可设置：
+# export ARCH_WEBHOOK_URL=http://127.0.0.1:8080/arch/graph
+# export ARCH_WEBHOOK_AUTH=your_token_if_needed  # 可选，作为 body.auth
 # 如需保护 ingest 接口，开启 token（请求头需携带 Authorization: Bearer <token> 或 x-scan-token）：
 # export SCAN_INGEST_TOKEN=your_token  # MCP 端同样需设置该变量以通过校验
 # 如需限制并发/速率（可选，0 或缺省为不限）：
@@ -172,6 +175,9 @@ open http://127.0.0.1:8080/arch/dashboard
   }
 }
 ```
+
+### 集成冒烟脚本
+- `examples/integration_smoke.sh`：启动 web（8081）、通过 MCP webhook 写入架构图、提交一次扫描并读取结果，便于本地验证端到端链路（需 cargo、curl、jq）。
 
 ## 🛠️ MCP 工具集
 
