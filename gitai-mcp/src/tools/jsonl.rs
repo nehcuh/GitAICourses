@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use gitai_core::SourceEdge;
+use gitai_core::{GuardReport, SourceEdge};
 use gitai_scanner::Vulnerability;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,7 +27,7 @@ impl Default for JsonlValidateTool {
 #[derive(Deserialize)]
 struct ValidateRequest {
     path: String,
-    kind: Option<String>, // scan | arch | any
+    kind: Option<String>, // scan | arch | guard | any
 }
 
 #[async_trait]
@@ -43,7 +43,7 @@ impl Tool for JsonlValidateTool {
                 );
                 props.insert(
                     "kind".into(),
-                    json!({"type":"string","enum":["scan","arch","any"],"description":"Optional schema hint: scan (Vulnerability), arch (SourceEdge[] or SourceEdge), any (just JSON)"}),
+                    json!({"type":"string","enum":["scan","arch","guard","any"],"description":"Optional schema hint: scan (Vulnerability), arch (SourceEdge[] or SourceEdge), guard (GuardReport), any (just JSON)"}),
                 );
                 props
             });
@@ -75,10 +75,10 @@ impl Tool for JsonlValidateTool {
             .trim()
             .to_ascii_lowercase();
         match kind.as_str() {
-            "scan" | "arch" | "any" => {}
+            "scan" | "arch" | "guard" | "any" => {}
             _ => {
                 return Err(McpError::InvalidParams(
-                    "kind must be one of: scan | arch | any".to_string(),
+                    "kind must be one of: scan | arch | guard | any".to_string(),
                 ));
             }
         }
@@ -112,6 +112,7 @@ impl Tool for JsonlValidateTool {
                             serde_json::from_str::<Vec<SourceEdge>>(trimmed).map(|_| ())
                         }
                     }
+                    "guard" => serde_json::from_str::<GuardReport>(trimmed).map(|_| ()),
                     _ => serde_json::from_str::<Value>(trimmed).map(|_| ()),
                 };
                 if res.is_ok() {

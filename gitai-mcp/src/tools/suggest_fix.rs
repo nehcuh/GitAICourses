@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use gitai_core::RequirementContext;
 use gitai_scanner::Vulnerability;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ struct SuggestRequest {
     vulnerabilities: Vec<Vulnerability>,
     code_snippets: Option<HashMap<String, String>>,
     dependencies: Option<HashMap<String, DepContext>>,
+    requirements: Option<RequirementContext>,
     language: Option<String>,
     mode: Option<String>,
 }
@@ -76,6 +78,13 @@ impl Tool for SuggestFixTool {
             }),
         );
         props.insert(
+            "requirements".into(),
+            json!({
+                "type": "object",
+                "description": "Optional requirement context (e.g. from github_issue_context): includes acceptance criteria to align fixes.",
+            }),
+        );
+        props.insert(
             "language".into(),
             json!({"type":"string","description":"Optional language/framework hint."}),
         );
@@ -114,8 +123,13 @@ impl Tool for SuggestFixTool {
         let snippets = sanitize_snippets(req.code_snippets.take());
 
         let summary = render_summary(&req.vulnerabilities, lang.as_deref());
-        let prompt =
-            render_prompt(&req.vulnerabilities, &snippets, &req.dependencies, lang.as_deref());
+        let prompt = render_prompt(
+            &req.vulnerabilities,
+            &snippets,
+            &req.dependencies,
+            &req.requirements,
+            lang.as_deref(),
+        );
 
         let mut contents = Vec::new();
         if mode == "text" || mode == "both" {
@@ -127,6 +141,7 @@ impl Tool for SuggestFixTool {
                 "vulnerabilities": req.vulnerabilities,
                 "code_snippets": snippets,
                 "dependencies": req.dependencies,
+                "requirements": req.requirements,
                 "language": lang,
             });
             let json_text =
@@ -179,6 +194,7 @@ fn render_prompt(
     vulns: &[Vulnerability],
     snippets: &Option<HashMap<String, String>>,
     deps: &Option<HashMap<String, DepContext>>,
+    reqs: &Option<RequirementContext>,
     lang: Option<&str>,
 ) -> String {
     let mut prompt = String::new();
@@ -191,6 +207,22 @@ fn render_prompt(
 
     if let Some(lang) = lang {
         prompt.push_str(&format!("Language/framework hint: {lang}\n\n"));
+    }
+
+    if let Some(req) = reqs {
+        prompt.push_str("Requirement context:\n");
+        prompt.push_str(&format!("- repo: {repo}\n", repo = req.repo));
+        prompt.push_str(&format!("- issue: #{n} {t}\n", n = req.number, t = req.title));
+        prompt.push_str(&format!("- url: {u}\n", u = req.url));
+        if !req.acceptance_criteria.is_empty() {
+            prompt.push_str("- acceptance criteria:\n");
+            for item in &req.acceptance_criteria {
+                prompt.push_str(&format!("  - {item}\n"));
+            }
+        } else {
+            prompt.push_str("- acceptance criteria: (missing)\n");
+        }
+        prompt.push('\n');
     }
 
     prompt.push_str("Findings:\n");
@@ -224,15 +256,15 @@ fn render_prompt(
         prompt.push_str("\nDependency context:\n");
         for (file, dep) in dep_map {
             prompt.push_str(&format!("* {file}\n"));
-            if let Some(up) = &dep.upstream {
-                if !up.is_empty() {
-                    prompt.push_str(&format!("  upstream: {}\n", up.join(", ")));
-                }
+            if let Some(up) = &dep.upstream
+                && !up.is_empty()
+            {
+                prompt.push_str(&format!("  upstream: {}\n", up.join(", ")));
             }
-            if let Some(down) = &dep.downstream {
-                if !down.is_empty() {
-                    prompt.push_str(&format!("  downstream: {}\n", down.join(", ")));
-                }
+            if let Some(down) = &dep.downstream
+                && !down.is_empty()
+            {
+                prompt.push_str(&format!("  downstream: {}\n", down.join(", ")));
             }
         }
     }

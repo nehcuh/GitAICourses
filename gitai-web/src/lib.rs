@@ -7,8 +7,8 @@ use axum::{
     routing::{Router, get, post},
 };
 use futures::{Stream, StreamExt};
-use gitai_core::{SourceEdge, SourceGraph};
-use gitai_scanner::{MockScanner, OpengrepScanner, Severity, Vulnerability};
+use gitai_core::{GuardReport, SourceEdge, SourceGraph};
+use gitai_scanner::{GitAiIgnore, MockScanner, OpengrepScanner, Severity, Vulnerability};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -31,6 +31,8 @@ pub struct AppState {
     pub version: String,
     pub store: ScanStore,
     pub ingest_token: Option<String>,
+    pub guard_store: GuardStore,
+    pub guard_token: Option<String>,
     pub arch_store: Option<ArchStore>,
     pub arch_token: Option<String>,
     pub scan_limit: Option<usize>,
@@ -65,6 +67,21 @@ pub fn router(state: AppState) -> Router {
         state.scan_timeout_ms,
     );
 
+    let guard_router = apply_timeout(
+        apply_rate_limit(
+            apply_limit(
+                Router::new()
+                    .route("/results", get(list_guard_results))
+                    .route("/ingest", post(ingest_guard))
+                    .route("/events", get(guard_events))
+                    .route("/dashboard", get(guard_dashboard)),
+                state.scan_limit,
+            ),
+            state.scan_rate_limit,
+        ),
+        state.scan_timeout_ms,
+    );
+
     let arch_router = apply_timeout(
         apply_rate_limit(
             apply_limit(
@@ -82,6 +99,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .nest("/scan", scan_router)
+        .nest("/guard", guard_router)
         .nest("/arch", arch_router)
         .with_state(state)
         .layer(middleware::from_fn(log_middleware))
@@ -106,6 +124,12 @@ struct ScanResult {
 struct ScanResponse {
     total: usize,
     items: Vec<ScanResult>,
+}
+
+#[derive(Serialize)]
+struct GuardResponse {
+    total: usize,
+    items: Vec<GuardReport>,
 }
 
 #[instrument]
@@ -133,6 +157,35 @@ async fn list_results(
         })
         .collect();
     (StatusCode::OK, Json(ScanResponse { total, items })).into_response()
+}
+
+#[derive(Default, Deserialize, Debug)]
+struct GuardPagingParams {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    auth: Option<String>,
+}
+
+#[instrument]
+async fn list_guard_results(
+    State(state): State<AppState>,
+    Query(paging): Query<GuardPagingParams>,
+) -> Response {
+    if let Some(token) = &state.guard_token
+        && !verify_auth(&paging.auth, token)
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    }
+    let reports = state.guard_store.list().await;
+    let total = reports.len();
+    let offset = paging.offset.unwrap_or(0);
+    let limit = paging.limit.unwrap_or(20);
+    let items = if offset >= reports.len() {
+        Vec::new()
+    } else {
+        reports.into_iter().skip(offset).take(limit).collect()
+    };
+    (StatusCode::OK, Json(GuardResponse { total, items })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -309,26 +362,47 @@ async fn ingest_scan(
     Json(req): Json<IngestRequest>,
 ) -> Response {
     if let Some(expected) = state.ingest_token.as_ref() {
-        let provided = extract_token(&headers);
+        let provided = extract_scan_token(&headers);
         if provided.as_deref() != Some(expected.as_str()) {
             return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
                 .into_response();
         }
     }
 
-    state.store.append(req.findings).await;
+    let findings = apply_gitaiignore(req.findings);
+    state.store.append(findings).await;
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "ok" }))).into_response()
 }
 
-fn scan_code(code: &str, path: &str) -> Vec<Vulnerability> {
-    match OpengrepScanner::from_env().and_then(|scanner| scanner.scan_snippet(code, path)) {
-        Ok(res) => res,
-        Err(err) => {
-            let mut res = MockScanner::scan_snippet(code, Some(path));
-            res.push(fallback_error(err, path));
-            res
+#[instrument(skip(report, state))]
+async fn ingest_guard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(report): Json<GuardReport>,
+) -> Response {
+    if let Some(expected) = state.guard_token.as_ref() {
+        let provided = extract_guard_token(&headers);
+        if provided.as_deref() != Some(expected.as_str()) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
         }
     }
+
+    state.guard_store.append(report).await;
+    (StatusCode::ACCEPTED, Json(json!({ "status": "ok" }))).into_response()
+}
+
+fn scan_code(code: &str, path: &str) -> Vec<Vulnerability> {
+    let findings =
+        match OpengrepScanner::from_env().and_then(|scanner| scanner.scan_snippet(code, path)) {
+            Ok(res) => res,
+            Err(err) => {
+                let mut res = MockScanner::scan_snippet(code, Some(path));
+                res.push(fallback_error(err, path));
+                res
+            }
+        };
+    apply_gitaiignore(findings)
 }
 
 fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability {
@@ -342,7 +416,49 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
     }
 }
 
-fn extract_token(headers: &HeaderMap) -> Option<String> {
+fn apply_gitaiignore(findings: Vec<Vulnerability>) -> Vec<Vulnerability> {
+    let Some(root) = infer_ignore_root() else {
+        return findings;
+    };
+    let load = match GitAiIgnore::load_from_root(&root) {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(%err, "failed to load .gitaiignore");
+            return findings;
+        }
+    };
+    let Some(load) = load else {
+        return findings;
+    };
+    for w in &load.warnings {
+        warn!(warning = %w, "gitaiignore warning");
+    }
+    if load.ignore.is_empty() {
+        return findings;
+    }
+
+    let filtered = load.ignore.apply(findings, Some(&root));
+    if !filtered.suppressed.is_empty() {
+        info!(
+            suppressed = filtered.suppressed.len(),
+            path = %load.path.display(),
+            "suppressed findings via .gitaiignore"
+        );
+    }
+    filtered.findings
+}
+
+fn infer_ignore_root() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("GITAI_ROOT") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    std::env::current_dir().ok()
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     if let Some(bearer) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -352,10 +468,22 @@ fn extract_token(headers: &HeaderMap) -> Option<String> {
             return Some(stripped.to_string());
         }
     }
+    None
+}
+
+fn extract_named_token(headers: &HeaderMap, header: &str) -> Option<String> {
     headers
-        .get("x-scan-token")
+        .get(header)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string())
+}
+
+fn extract_scan_token(headers: &HeaderMap) -> Option<String> {
+    extract_bearer_token(headers).or_else(|| extract_named_token(headers, "x-scan-token"))
+}
+
+fn extract_guard_token(headers: &HeaderMap) -> Option<String> {
+    extract_bearer_token(headers).or_else(|| extract_named_token(headers, "x-guard-token"))
 }
 
 fn verify_auth(provided: &Option<String>, expected: &str) -> bool {
@@ -437,60 +565,249 @@ async fn arch_graph(State(state): State<AppState>, Json(req): Json<Value>) -> Re
     (StatusCode::OK, Json(payload)).into_response()
 }
 
-// 简易可视化页面，发送请求到 /arch/graph 并用 mermaid 渲染。
+// 简易可视化页面：通过 SSE(/arch/events) 展示存储的依赖边；也支持手动 POST /arch/graph。
 async fn arch_dashboard() -> Html<&'static str> {
     Html(
         r#"<!doctype html>
-<html lang=\"en\">
+<html lang="en">
 <head>
-  <meta charset=\"UTF-8\">
+  <meta charset="UTF-8">
   <title>GitAI Architecture Graph</title>
   <style>
-    body { margin:0; font-family: \"Inter\", system-ui, -apple-system, sans-serif; background:#0f172a; color:#e5e7eb;}
-    header { padding:16px 20px; display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.04); position:sticky; top:0; }
-    h2 { margin:0; font-size:18px; }
-    main { padding: 18px 20px; }
-    textarea { width:100%; height:140px; background:#0b1220; color:#e5e7eb; border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:10px; }
-    button { margin-top:10px; padding:10px 12px; border:none; border-radius:10px; background:#22d3ee; color:#0b1220; font-weight:700; cursor:pointer; }
+    :root { --bg:#0f172a; --card:#111827; --text:#e5e7eb; --muted:#94a3b8; --accent:#22d3ee; }
+    body { margin:0; font-family:"Inter",system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    header { padding:20px 24px; display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.03); position:sticky; top:0; }
+    h2 { margin:0; font-size:20px; letter-spacing:0.3px; }
+    .pill { padding:6px 12px; border-radius:999px; background:rgba(34,211,238,0.12); color:var(--accent); font-weight:800; font-size:12px; text-transform:uppercase; letter-spacing:0.4px; }
+    main { padding:20px 24px 40px; display:grid; grid-template-columns: 1.6fr 1fr; gap:16px; align-items:start; }
+    .panel { background:var(--card); border:1px solid rgba(255,255,255,0.06); border-radius:14px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,0.3); }
+    input { background:#0b1220; color:var(--text); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; min-width:260px; }
+    textarea { width:100%; height:140px; background:#0b1220; color:var(--text); border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:10px; }
+    button { margin-top:10px; padding:10px 12px; border:none; border-radius:10px; background:var(--accent); color:#0b1220; font-weight:800; cursor:pointer; }
     button:hover { opacity:0.9; }
-    #graph { margin-top:18px; padding:12px; background:#111827; border:1px solid rgba(255,255,255,0.08); border-radius:12px; white-space:pre; overflow:auto; min-height:200px; }
-    .muted { color:#94a3b8; font-size:12px; margin-top:6px; }
+    .muted { color:var(--muted); font-size:12px; }
+    #svgWrap { margin-top:12px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:12px; overflow:auto; }
+    svg { display:block; min-width:700px; min-height:360px; }
+    pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.5; color:#cbd5e1; }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    #toast { position:fixed; bottom:18px; right:18px; background:rgba(17,24,39,0.92); border:1px solid rgba(255,255,255,0.08); padding:10px 12px; border-radius:12px; opacity:0; transition:opacity 0.2s ease; }
+    #toast.show { opacity:1; }
   </style>
 </head>
 <body>
-  <header><h2>Architecture Graph (Mermaid)</h2><span class=\"muted\">POST /arch/graph</span></header>
+  <header>
+    <h2>Architecture Graph</h2>
+    <span class="pill">/arch</span>
+  </header>
   <main>
-    <textarea id=\"payload\">{ \"edges\": [ { \"from\": \"A\", \"to\": \"B\" }, { \"from\": \"B\", \"to\": \"C\" } ] }</textarea>
-    <button id=\"run\">Generate</button>
-    <div id=\"graph\"></div>
-    <div class=\"muted\">提示：仅做本地可视化，未做鉴权；生产环境请前置安全策略。</div>
+    <section class="panel">
+      <div class="row">
+        <input id="auth" placeholder="auth token (optional, for /arch/events + /arch/graph)" />
+        <button id="connect" style="margin-top:0;">Connect</button>
+        <div class="muted">SSE /arch/events · POST /arch/graph</div>
+      </div>
+      <textarea id="payload">{ "edges": [ { "from": "A", "to": "B" }, { "from": "B", "to": "C" } ] }</textarea>
+      <button id="run">POST /arch/graph</button>
+      <div id="svgWrap"><svg id="svg" xmlns="http://www.w3.org/2000/svg"></svg></div>
+      <div class="muted" style="margin-top:10px;">提示：生产环境请前置鉴权/限流。</div>
+    </section>
+    <section class="panel">
+      <div class="muted" style="margin-bottom:10px;">Mermaid source (copy/paste)</div>
+      <pre id="mermaid">Waiting for /arch/events ...</pre>
+    </section>
   </main>
-  <script type=\"module\">
-    import mermaid from 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
-    mermaid.initialize({ startOnLoad: false, theme: 'dark' });
-
+  <div id="toast"></div>
+  <script>
+    const authEl = document.getElementById('auth');
+    const connectBtn = document.getElementById('connect');
     const runBtn = document.getElementById('run');
     const payloadEl = document.getElementById('payload');
-    const graphEl = document.getElementById('graph');
+    const svg = document.getElementById('svg');
+    const mermaidEl = document.getElementById('mermaid');
+    const toast = document.getElementById('toast');
+    let evtSource = null;
 
-    runBtn.onclick = async () => {
-      try {
-        const body = JSON.parse(payloadEl.value);
-        const res = await fetch('/arch/graph', { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)});
-        const json = await res.json();
-        const edges = json.edges || [];
-        let mer = 'graph LR\\n';
-        edges.forEach(e => { mer += `  ${sanitize(e.from)} --> ${sanitize(e.to)}\\n`; });
-        graphEl.innerHTML = '<div class=\"mermaid\">'+mer+'</div>';
-        mermaid.run({ querySelector: '#graph .mermaid' });
-      } catch(err) {
-        graphEl.textContent = 'Error: '+err;
-      }
-    };
+    const params = new URLSearchParams(location.search);
+    authEl.value = params.get('auth') || '';
+
+    function ping(msg) {
+      toast.textContent = msg;
+      toast.classList.add('show');
+      setTimeout(() => toast.classList.remove('show'), 1600);
+    }
 
     function sanitize(str) {
-      return (str || '').replace(/[^a-zA-Z0-9_]/g, '_');
+      return (str || '').toString().replace(/[^a-zA-Z0-9_]/g, '_');
     }
+
+    function buildMermaid(edges) {
+      let mer = 'graph LR\n';
+      edges.forEach(e => { mer += `  ${sanitize(e.from)} --> ${sanitize(e.to)}\n`; });
+      return mer.trim();
+    }
+
+    function renderSvg(edges) {
+      const nodes = [];
+      const seen = new Set();
+      edges.forEach(e => {
+        const a = sanitize(e.from);
+        const b = sanitize(e.to);
+        if (!seen.has(a)) { seen.add(a); nodes.push(a); }
+        if (!seen.has(b)) { seen.add(b); nodes.push(b); }
+      });
+
+      const n = Math.max(nodes.length, 1);
+      const cols = Math.ceil(Math.sqrt(n));
+      const rows = Math.ceil(n / cols);
+      const cellW = 180;
+      const cellH = 90;
+      const pad = 24;
+      const nodeW = 130;
+      const nodeH = 44;
+      const width = pad * 2 + cols * cellW;
+      const height = pad * 2 + rows * cellH;
+
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      svg.setAttribute('width', width);
+      svg.setAttribute('height', height);
+      svg.innerHTML = '';
+
+      const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+      const marker = document.createElementNS('http://www.w3.org/2000/svg', 'marker');
+      marker.setAttribute('id', 'arrow');
+      marker.setAttribute('viewBox', '0 0 10 10');
+      marker.setAttribute('refX', '10');
+      marker.setAttribute('refY', '5');
+      marker.setAttribute('markerWidth', '8');
+      marker.setAttribute('markerHeight', '8');
+      marker.setAttribute('orient', 'auto-start-reverse');
+      const arrowPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      arrowPath.setAttribute('d', 'M 0 0 L 10 5 L 0 10 z');
+      arrowPath.setAttribute('fill', '#22d3ee');
+      marker.appendChild(arrowPath);
+      defs.appendChild(marker);
+      svg.appendChild(defs);
+
+      const pos = new Map();
+      nodes.forEach((id, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        const x = pad + col * cellW + (cellW - nodeW) / 2;
+        const y = pad + row * cellH + (cellH - nodeH) / 2;
+        pos.set(id, { x, y });
+      });
+
+      // edges (under nodes)
+      edges.forEach(e => {
+        const from = sanitize(e.from);
+        const to = sanitize(e.to);
+        const a = pos.get(from);
+        const b = pos.get(to);
+        if (!a || !b) return;
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+        line.setAttribute('x1', a.x + nodeW);
+        line.setAttribute('y1', a.y + nodeH / 2);
+        line.setAttribute('x2', b.x);
+        line.setAttribute('y2', b.y + nodeH / 2);
+        line.setAttribute('stroke', '#22d3ee');
+        line.setAttribute('stroke-width', '2');
+        line.setAttribute('opacity', '0.85');
+        line.setAttribute('marker-end', 'url(#arrow)');
+        svg.appendChild(line);
+      });
+
+      // nodes (on top)
+      nodes.forEach(id => {
+        const p = pos.get(id);
+        if (!p) return;
+        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        rect.setAttribute('x', p.x);
+        rect.setAttribute('y', p.y);
+        rect.setAttribute('width', nodeW);
+        rect.setAttribute('height', nodeH);
+        rect.setAttribute('rx', '10');
+        rect.setAttribute('fill', '#0b1220');
+        rect.setAttribute('stroke', 'rgba(255,255,255,0.16)');
+        rect.setAttribute('stroke-width', '1');
+        const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+        text.setAttribute('x', p.x + nodeW / 2);
+        text.setAttribute('y', p.y + nodeH / 2 + 4);
+        text.setAttribute('text-anchor', 'middle');
+        text.setAttribute('font-family', 'Inter, system-ui, -apple-system, sans-serif');
+        text.setAttribute('font-size', '13');
+        text.setAttribute('fill', '#e5e7eb');
+        text.textContent = id;
+        g.appendChild(rect);
+        g.appendChild(text);
+        svg.appendChild(g);
+      });
+    }
+
+    function renderEdges(edges) {
+      mermaidEl.textContent = buildMermaid(edges);
+      renderSvg(edges);
+    }
+
+    function connectSse() {
+      if (evtSource) {
+        try { evtSource.close(); } catch (_) {}
+      }
+      const auth = (authEl.value || '').trim();
+      const url = auth ? `/arch/events?auth=${encodeURIComponent(auth)}` : '/arch/events';
+      evtSource = new EventSource(url);
+      evtSource.onmessage = (e) => {
+        try {
+          const data = JSON.parse(e.data || '[]');
+          if (data && data.error) {
+            ping('Unauthorized');
+            mermaidEl.textContent = 'Error: unauthorized (missing/invalid auth)';
+            svg.innerHTML = '';
+            return;
+          }
+          const edges = Array.isArray(data) ? data : (data.edges || []);
+          renderEdges(edges);
+          ping(`Updated (${(edges || []).length} edges)`);
+        } catch (err) {
+          ping('Error');
+          mermaidEl.textContent = 'Error: ' + err;
+          svg.innerHTML = '';
+        }
+      };
+      evtSource.onerror = () => { ping('SSE error'); };
+      ping('Connected');
+    }
+
+    async function postGraph() {
+      try {
+        const body = JSON.parse(payloadEl.value || '{}');
+        const auth = (authEl.value || '').trim();
+        if (auth && !body.auth && !body.token) body.auth = auth;
+        const res = await fetch('/arch/graph', {
+          method:'POST',
+          headers:{'content-type':'application/json'},
+          body: JSON.stringify(body),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          ping('Error');
+          mermaidEl.textContent = 'Error: ' + (json.error || res.statusText || 'request failed');
+          svg.innerHTML = '';
+          return;
+        }
+        const edges = json.edges || [];
+        renderEdges(edges);
+        ping(`Posted (${edges.length} edges)`);
+      } catch (err) {
+        ping('Error');
+        mermaidEl.textContent = 'Error: ' + err;
+        svg.innerHTML = '';
+      }
+    }
+
+    connectBtn.onclick = connectSse;
+    runBtn.onclick = postGraph;
+    connectSse();
   </script>
 </body>
 </html>
@@ -578,6 +895,69 @@ impl ScanStore {
 }
 
 impl Default for ScanStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GuardStore {
+    inner: Arc<Mutex<VecDeque<GuardReport>>>,
+    watch: Arc<tokio::sync::watch::Sender<Vec<GuardReport>>>,
+    persist_path: Option<PathBuf>,
+}
+
+impl GuardStore {
+    pub fn new() -> Self {
+        Self::with_persistence(None)
+    }
+
+    pub fn with_persistence(persist_path: Option<PathBuf>) -> Self {
+        const MAX_ITEMS: usize = 200;
+        let mut initial = persist_path
+            .as_ref()
+            .and_then(|p| read_persisted_guard_reports(p).ok())
+            .unwrap_or_default();
+        if initial.len() > MAX_ITEMS {
+            initial = initial.split_off(initial.len() - MAX_ITEMS);
+        }
+        let (tx, _rx) = tokio::sync::watch::channel(initial.clone());
+        let inner = VecDeque::from(initial);
+        Self { inner: Arc::new(Mutex::new(inner)), watch: Arc::new(tx), persist_path }
+    }
+
+    pub async fn append(&self, report: GuardReport) {
+        const MAX_ITEMS: usize = 200;
+        let last;
+        {
+            let mut guard = self.inner.lock().await;
+            guard.push_back(report);
+            while guard.len() > MAX_ITEMS {
+                guard.pop_front();
+            }
+            let snapshot: Vec<GuardReport> = guard.iter().cloned().collect();
+            let _ = self.watch.send(snapshot);
+            last = guard.back().cloned();
+        }
+
+        if let (Some(path), Some(tail)) = (self.persist_path.clone(), last)
+            && let Ok(encoded) = serde_json::to_vec(&tail)
+        {
+            let _ = append_line(&path, &encoded).await;
+        }
+    }
+
+    pub async fn list(&self) -> Vec<GuardReport> {
+        let guard = self.inner.lock().await;
+        guard.iter().cloned().collect()
+    }
+
+    pub fn subscribe(&self) -> WatchStream<Vec<GuardReport>> {
+        WatchStream::new(self.watch.subscribe())
+    }
+}
+
+impl Default for GuardStore {
     fn default() -> Self {
         Self::new()
     }
@@ -677,6 +1057,19 @@ async fn scan_events(
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+async fn guard_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, std::io::Error>>> {
+    // SSE 暂不鉴权，如需保护请前置代理或添加 token 检查
+    let stream = state.guard_store.subscribe().map(|reports| {
+        let payload = serde_json::to_string(&reports).unwrap_or_else(|_| "[]".to_string());
+        Ok(Event::default().data(payload))
+    });
+
+    Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
 async fn arch_events(
     State(state): State<AppState>,
     Query(auth): Query<AuthParam>,
@@ -701,6 +1094,154 @@ async fn arch_events(
 
     Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn guard_dashboard() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>GitAI Guard Dashboard</title>
+  <style>
+    :root { color-scheme: light; --bg:#0f172a; --card:#111827; --text:#e5e7eb; --muted:#94a3b8; --accent:#a78bfa; }
+    body { margin:0; font-family:"Inter",system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
+    header { padding:20px 24px; display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.03); position:sticky; top:0; }
+    h2 { margin:0; font-size:20px; letter-spacing:0.3px; }
+    .pill { padding:6px 12px; border-radius:999px; background:rgba(167,139,250,0.12); color:var(--accent); font-weight:700; font-size:12px; text-transform:uppercase; letter-spacing:0.4px; }
+    main { padding:20px 24px 40px; display:grid; grid-template-columns: 2.2fr 1.3fr; gap:16px; align-items:start; }
+    .panel { background:var(--card); border:1px solid rgba(255,255,255,0.06); border-radius:14px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,0.3); }
+    .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    input { background:#0b1220; color:var(--text); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; min-width:260px; }
+    button { padding:10px 12px; border:none; border-radius:10px; background:var(--accent); color:#0b1220; font-weight:800; cursor:pointer; }
+    button:hover { opacity:0.9; }
+    .muted { color:var(--muted); font-size:12px; }
+    .list { display:grid; gap:10px; margin-top:12px; }
+    .card { padding:12px; border-radius:12px; border:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.03); cursor:pointer; }
+    .card:hover { border-color: rgba(167,139,250,0.5); }
+    .title { display:flex; justify-content:space-between; gap:10px; }
+    .tag { padding:3px 8px; border-radius:999px; font-size:12px; background:rgba(148,163,184,0.14); color:var(--text); }
+    pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.5; color:#cbd5e1; }
+    #toast { position:fixed; bottom:18px; right:18px; background:rgba(17,24,39,0.92); border:1px solid rgba(255,255,255,0.08); padding:10px 12px; border-radius:12px; opacity:0; transition:opacity 0.2s ease; }
+    #toast.show { opacity:1; }
+  </style>
+</head>
+<body>
+  <header>
+    <h2>GitAI Guard Dashboard</h2>
+    <span class="pill">/guard</span>
+  </header>
+  <main>
+    <section class="panel">
+      <div class="row">
+        <input id="auth" placeholder="auth token (optional, for /guard/results)" />
+        <button id="reload">Reload</button>
+        <span class="muted">GET /guard/results · POST /guard/ingest · SSE /guard/events</span>
+      </div>
+      <div id="list" class="list"></div>
+    </section>
+    <section class="panel">
+      <div class="muted" style="margin-bottom:10px;">Selected report (JSON)</div>
+      <pre id="detail">No report yet.</pre>
+    </section>
+  </main>
+  <div id="toast"></div>
+  <script>
+    const authEl = document.getElementById('auth');
+    const listEl = document.getElementById('list');
+    const detailEl = document.getElementById('detail');
+    const toast = document.getElementById('toast');
+    const reloadBtn = document.getElementById('reload');
+
+    const params = new URLSearchParams(location.search);
+    authEl.value = params.get('auth') || '';
+
+    function api(path) {
+      const auth = (authEl.value || '').trim();
+      if (!auth) return path;
+      const url = new URL(path, location.origin);
+      url.searchParams.set('auth', auth);
+      return url.pathname + '?' + url.searchParams.toString();
+    }
+
+    function fmtStats(s) {
+      if (!s) return 'n/a';
+      return `C${s.critical||0} H${s.high||0} M${s.medium||0} L${s.low||0} T${s.total||0}`;
+    }
+
+    function ping(msg) {
+      toast.textContent = msg;
+      toast.classList.add('show');
+      setTimeout(() => toast.classList.remove('show'), 1600);
+    }
+
+    function render(reports) {
+      listEl.innerHTML = '';
+      if (!reports || reports.length === 0) {
+        listEl.innerHTML = '<div class="muted">No guard reports yet.</div>';
+        detailEl.textContent = 'No report yet.';
+        return;
+      }
+      reports.slice().reverse().forEach((r, idx) => {
+        const decision = r.decision || {};
+        const scan = r.scan || {};
+        const card = document.createElement('div');
+        card.className = 'card';
+        const title = document.createElement('div');
+        title.className = 'title';
+        title.innerHTML = `<div><strong>${decision.status || 'unknown'}</strong> <span class="muted">(${decision.fail_on || 'n/a'})</span></div><span class="tag">${fmtStats(scan.stats)}</span>`;
+        const meta = document.createElement('div');
+        meta.className = 'muted';
+        const changed = (r.changed_files || []).length;
+        const findings = (scan.findings || []).length;
+        meta.textContent = `changed_files=${changed} findings=${findings} engine=${scan.engine || 'n/a'}`;
+        card.appendChild(title);
+        card.appendChild(meta);
+        card.onclick = () => {
+          detailEl.textContent = JSON.stringify(r, null, 2);
+          ping('Selected');
+        };
+        listEl.appendChild(card);
+        if (idx === 0) {
+          detailEl.textContent = JSON.stringify(r, null, 2);
+        }
+      });
+    }
+
+    async function load() {
+      try {
+        const res = await fetch(api('/guard/results?offset=0&limit=50'));
+        if (!res.ok) {
+          detailEl.textContent = `Error: ${res.status} ${res.statusText}`;
+          ping('Load failed');
+          return;
+        }
+        const json = await res.json();
+        render(json.items || []);
+        ping('Loaded');
+      } catch (e) {
+        detailEl.textContent = `Error: ${e}`;
+        ping('Load error');
+      }
+    }
+
+    reloadBtn.onclick = load;
+    load();
+
+    const es = new EventSource('/guard/events');
+    es.onmessage = (e) => {
+      try {
+        const reports = JSON.parse(e.data || '[]');
+        if (Array.isArray(reports)) {
+          render(reports);
+        }
+      } catch (_) {}
+    };
+  </script>
+</body>
+</html>
+"#,
+    )
 }
 
 async fn scan_dashboard() -> Html<&'static str> {
@@ -939,6 +1480,22 @@ fn read_persisted_edges(path: &PathBuf) -> std::io::Result<Vec<SourceEdge>> {
     Ok(Vec::new())
 }
 
+fn read_persisted_guard_reports(path: &PathBuf) -> std::io::Result<Vec<GuardReport>> {
+    let content = std::fs::read_to_string(path)?;
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<GuardReport>(trimmed) {
+            Ok(v) => out.push(v),
+            Err(e) => warn!("Skip corrupted guard report line: {}", e),
+        }
+    }
+    Ok(out)
+}
+
 /// 启动 Axum Web 服务
 pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
@@ -962,6 +1519,8 @@ mod tests {
             version: "0.1.0".to_string(),
             store: ScanStore::default(),
             ingest_token: None,
+            guard_store: GuardStore::default(),
+            guard_token: None,
             arch_store: None,
             arch_token: None,
             scan_limit: None,

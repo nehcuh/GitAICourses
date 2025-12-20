@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 # 本地 crate
 gitai-core = { path = "../gitai-core" }
+gitai-github = { path = "../gitai-github" }
 gitai-mcp = { path = "../gitai-mcp" }
 gitai-scanner = { path = "../gitai-scanner" }
 gitai-web = { path = "../gitai-web" }
@@ -22,7 +23,11 @@ clap.workspace = true
 
 # 序列化
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
+
+# HTTP 客户端（用于 Guard/Webhook）
+reqwest.workspace = true
 
 # 错误处理
 thiserror.workspace = true

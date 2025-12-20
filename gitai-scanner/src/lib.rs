@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -6,29 +6,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Severity {
-    Critical,
-    High,
-    Medium,
-    Low,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Location {
-    pub file: String,
-    pub line: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Vulnerability {
-    pub id: String,
-    pub severity: Severity,
-    pub title: String,
-    pub description: String,
-    pub remediation: String,
-    pub location: Location,
-}
+mod gitai_ignore;
+pub use gitai_core::{FilteredFindings, Location, Severity, SuppressedFinding, Vulnerability};
+pub use gitai_ignore::{GITAIIGNORE_FILENAME, GitAiIgnore, GitAiIgnoreError, GitAiIgnoreLoad};
 
 /// 模拟扫描器：返回固定的示例漏洞，便于开发与课程演示。
 pub struct MockScanner;
@@ -346,7 +326,11 @@ impl SemgrepFinding {
             description: self.check_id.clone(),
             remediation: "Review semgrep rule remediation guidance.".to_string(),
             location: Location {
-                file: if self.path.is_empty() { default_path.to_string() } else { self.path },
+                file: if default_path.trim().is_empty() {
+                    self.path
+                } else {
+                    default_path.to_string()
+                },
                 line: self.start.line,
             },
         }

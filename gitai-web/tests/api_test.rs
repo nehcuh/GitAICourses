@@ -2,7 +2,7 @@ use axum::{
     body::{self, Body},
     http::{Request, StatusCode},
 };
-use gitai_web::{AppState, ArchStore, ScanStore, router};
+use gitai_web::{AppState, ArchStore, GuardStore, ScanStore, router};
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -12,6 +12,8 @@ async fn submit_scan_returns_findings() {
         version: "0.1.0".into(),
         store: ScanStore::default(),
         ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: None,
         arch_token: None,
         scan_limit: None,
@@ -75,6 +77,8 @@ async fn list_results_respects_paging() {
         version: "0.1.0".into(),
         store,
         ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: None,
         arch_token: None,
         scan_limit: None,
@@ -114,6 +118,8 @@ async fn list_results_requires_auth_when_token_set() {
         version: "0.1.0".into(),
         store,
         ingest_token: Some("secret".into()),
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: None,
         arch_token: None,
         scan_limit: None,
@@ -157,6 +163,8 @@ async fn ingest_scan_requires_token() {
         version: "0.1.0".into(),
         store,
         ingest_token: Some("secret".into()),
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: None,
         arch_token: None,
         scan_limit: None,
@@ -227,6 +235,8 @@ async fn list_results_reads_persisted_file() {
         version: "0.1.0".into(),
         store: store_cold,
         ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: None,
         arch_token: None,
         scan_limit: None,
@@ -274,6 +284,8 @@ async fn arch_graph_persists_edges() {
         version: "0.1.0".into(),
         store: ScanStore::default(),
         ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: Some(ArchStore::new(Some(path.clone()))),
         arch_token: None,
         scan_limit: None,
@@ -315,6 +327,8 @@ async fn arch_graph_requires_auth_when_token_set() {
         version: "0.1.0".into(),
         store: ScanStore::default(),
         ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
         arch_store: None,
         arch_token: Some("secret".into()),
         scan_limit: None,
@@ -353,4 +367,210 @@ async fn arch_graph_requires_auth_when_token_set() {
         .await
         .unwrap();
     assert_eq!(authorized.status(), StatusCode::OK);
+}
+
+fn guard_report_payload() -> String {
+    serde_json::json!({
+        "version": "0.1.0",
+        "root": ".",
+        "changed_files": ["a.rs"],
+        "scanned_files": ["a.rs"],
+        "scan": {
+            "engine": "mock",
+            "used_fallback": true,
+            "fallback_reason": "no opengrep",
+            "files": ["a.rs"],
+            "findings": [],
+            "suppressed": [],
+            "stats": {"critical":0,"high":0,"medium":0,"low":0,"total":0}
+        },
+        "decision": {
+            "status": "allow",
+            "fail_on": "high",
+            "stats": {"critical":0,"high":0,"medium":0,"low":0,"total":0},
+            "reason": "no findings"
+        },
+        "warnings": []
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn ingest_guard_requires_token() {
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: Some("secret".into()),
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let payload = guard_report_payload();
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/guard/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/guard/ingest")
+                .header("content-type", "application/json")
+                .header("Authorization", "Bearer secret")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn list_guard_results_requires_auth_when_token_set() {
+    let guard_store = GuardStore::default();
+    let report: gitai_core::GuardReport = serde_json::from_str(&guard_report_payload()).unwrap();
+    guard_store.append(report).await;
+
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        guard_store,
+        guard_token: Some("secret".into()),
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/guard/results")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .uri("/guard/results?auth=secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn list_guard_results_reads_persisted_file() {
+    let path = std::env::temp_dir().join(format!(
+        "guard_store_test_{}.jsonl",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    ));
+
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        guard_store: GuardStore::with_persistence(Some(path.clone())),
+        guard_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let payload = guard_report_payload();
+    let ingest = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/guard/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest.status(), StatusCode::ACCEPTED);
+
+    // 新实例仅依赖持久化文件
+    let state_cold = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        guard_store: GuardStore::with_persistence(Some(path.clone())),
+        guard_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app_cold = router(state_cold);
+
+    let response = app_cold
+        .oneshot(
+            Request::builder()
+                .uri("/guard/results")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let items = json.get("items").and_then(|v| v.as_array()).unwrap();
+    assert!(items.iter().any(|i| i.get("root") == Some(&".".into())));
+
+    let _ = tokio::fs::remove_file(path).await;
 }

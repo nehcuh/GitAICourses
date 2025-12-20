@@ -2,7 +2,7 @@
 
 > **项目名称**: GitAI (AI-Guardian)
 > **适用版本**: Rust 2024 Edition
-> **最后更新**: 2025-12-03
+> **最后更新**: 2025-12-18
 > **定位**: 基于 MCP 协议的 AI 代码安全与架构一致性守护 Agent
 
 ## 1. 技术栈与版本选型 (Tech Stack)
@@ -104,12 +104,18 @@ LLM 可调用的原子能力列表：
    - 行为：回显 `message`，用于调试/连通性测试。
    - 返回：Text（message）。
 
-2. `scan_opengrep(code: String, path?: String)`
-   - 行为：优先使用 opengrep/semgrep-rules 扫描代码片段；失败回退 mock 关键词规则
-     （`TODO/FIXME/password/api_key/token/secret/AKIA...`）。
+2. `scan_opengrep(code?: String, path?: String, scan_file?: bool)`
+   - 行为：优先使用 opengrep/semgrep-rules 扫描；失败回退 mock 关键词规则（`TODO/FIXME/password/api_key/token/secret/AKIA...`）。
+   - 输入模式：
+     - 片段扫描（默认）：`code` 非空，`path` 仅作定位标签。
+     - 文件/目录扫描：`scan_file=true` 且 `code` 为空时，从 `path` 读取文件或递归目录（忽略隐藏/产物目录，限制文件数/大小）后扫描。
    - 返回：Text（人类可读摘要） + Text（JSON：`Vec<Vulnerability>`）。
 
-3. `architecture_summary(...)`
+3. `suggest_fix(vulnerabilities: [], code_snippets?: {}, dependencies?: {}, requirements?: RequirementContext, language?: String, mode?: String)`
+   - 行为：基于扫描结果和可选上下文（代码片段/依赖/需求）生成 LLM 修复提示（不直接改代码）。
+   - 返回：Text（摘要） + Text（JSON：prompt 和上下文）。
+
+4. `architecture_summary(...)`
    - 行为：对 `target` 进行依赖影响分析。输入可提供 `edges`（from->to）或 `files`（file -> deps[]），
      `target` 为分析起点；`changed_files` 可选用于逐项计算影响。
    - 自动扫描：`auto: true` + `root` 可自动扫描多语言依赖（Rust/JS/TS/Python/Java），并可选自动收集
@@ -119,13 +125,17 @@ LLM 可调用的原子能力列表：
      `auto_summary`（`auto_files=[]` 且 `auto_summary.truncated=true`），避免返回不完整图导致误判。
    - 返回：Text（人类可读摘要） + Text（JSON：impact + auto_summary 等结构化数据）。
 
-4. `architecture_graph(...)`
+5. `architecture_graph(...)`
    - 行为：返回依赖图（nodes/edges）。输入同上（`edges/files` 或 `auto` 自动扫描）。
    - 大仓库保护：同 `architecture_summary`。
    - 返回：Text（人类可读摘要） + Text（JSON：graph + auto_summary 等结构化数据）。
 
-5. `validate_jsonl(path: String, kind?: \"scan\"|\"arch\"|\"any\")`
-   - 行为：校验 JSONL 文件逐行 JSON，并按 `kind` 选择 schema hint（扫描结果/架构边/任意 JSON）。
+6. `github_issue_context(repo?: String, issue: u64)`
+   - 行为：拉取 GitHub Issue 并抽取验收标准（AC/checklist），为需求对齐提供结构化上下文。
+   - 返回：Text（人类可读摘要） + Text（JSON：`RequirementContext`）。
+
+7. `validate_jsonl(path: String, kind?: \"scan\"|\"arch\"|\"guard\"|\"any\")`
+   - 行为：校验 JSONL 文件逐行 JSON，并按 `kind` 选择 schema hint（扫描结果/架构边/guard 报告/任意 JSON）。
    - 返回：Text（人类可读摘要） + Text（JSON：统计 + 错误行明细）。
 
 ## 5. 工程限制与原则

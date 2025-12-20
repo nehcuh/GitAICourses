@@ -51,6 +51,7 @@
 gitai-monorepo/
 ├── Cargo.toml              # Workspace 根配置
 ├── gitai-core/             # 领域模型与核心算法（无 I/O）
+├── gitai-github/           # GitHub API 集成（Issue/PR 读写封装）
 ├── gitai-mcp/              # MCP 协议层与 Tool 定义
 ├── gitai-scanner/          # 安全扫描引擎（Opengrep 集成）
 ├── gitai-web/              # Axum Web 服务器 + WebSocket
@@ -110,19 +111,47 @@ cargo run -p gitai-cli -- mcp
 # }
 # 仅处理一条消息（便于调试/测试）
 cargo run -p gitai-cli -- mcp --once
+# MCP Resources/Prompts（供外部 LLM 客户端拉取文档与模板）
+# 详见：docs/使用_MCP资源与提示词.md
 
-# 启动 Web 服务（当前提供 /health）
+# 启动 Web 服务
 cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
+
+# 运行 Guard（扫描→结构→（可选）GitHub Issue→修复提示→决策）
+# 默认从 `git status` 自动发现变更文件；输出 human + JSON；默认 fail-on=high
+cargo run -p gitai-cli -- guard
+# 需求对齐：支持 123 / #123 / owner/repo#123（repo 也可用 env: GITHUB_REPOSITORY）
+# export GITHUB_TOKEN=...
+cargo run -p gitai-cli -- guard --github-issue "#123"
+# 写回 PR Comment（幂等更新；默认 best-effort，失败不影响 exit code；可加 --github-comment-strict）
+# export GITHUB_TOKEN=...
+cargo run -p gitai-cli -- guard --github-pr 123 --github-comment --github-issue "#123"
+# 写回 Check Run（用于 required checks；默认 best-effort；可加 --github-check-strict）
+# export GITHUB_TOKEN=...
+cargo run -p gitai-cli -- guard --github-check --github-issue "#123"
+# GitHub Actions（PR 自动评论 + Check Run + exit code 拦截）示例：.github/workflows/gitai_guard.yml
+
+# 误报管理（.gitaiignore）
+# 在仓库根目录放置 `.gitaiignore`（或设置 GITAI_ROOT），支持按规则 id / 路径前缀 / 严重度忽略：
+# 详见：docs/使用_.gitaiignore误报管理.md
 
 # 启用真实扫描（需本地安装 opengrep/semgrep，并拉取 semgrep-rules）
 # export OPENGREP_BIN=/path/to/opengrep
 # export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/semgrep-rules
 # 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/semgrep-rules
-# Web API：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（支持持久化 JSONL 读取与过滤；如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/scan/events`，Dashboard `/scan/dashboard`（历史+实时、过滤、详情），架构可视化 `/arch/graph` + `/arch/dashboard`（本地 mermaid 渲染），架构 SSE `/arch/events`
+# Web API：
+# - Scan：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/scan/events`，Dashboard `/scan/dashboard`
+# - Guard：`/guard/ingest`（POST GuardReport JSON），`/guard/results?offset=&limit=`（如配置 `GUARD_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/guard/events`，Dashboard `/guard/dashboard`
+# - Arch：`/arch/graph` + `/arch/dashboard`（本地 SVG 预览 + Mermaid 源码），SSE `/arch/events`
+# Guard→Web 使用说明：docs/使用_Web接收Guard报告.md
 # 如果希望 MCP 扫描结果自动写入 Web 存储，可设置：
 # export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest
+# 如果希望 `gitai-cli guard` 把报告自动写入 Web 存储，可设置：
+# export GUARD_WEBHOOK_URL=http://127.0.0.1:8080/guard/ingest
 # 如需持久化扫描结果到文件（JSON Lines），可设置：
 # export SCAN_STORE_PATH=/tmp/scan_results.jsonl
+# 如需持久化 Guard 报告到文件（JSON Lines），可设置：
+# export GUARD_STORE_PATH=/tmp/guard_reports.jsonl
 # 如需持久化架构分析结果（JSON Lines），可设置：
 # export ARCH_STORE_PATH=/tmp/arch_graph.jsonl
 # 如需保护架构接口（/arch/graph, /arch/events），可设置：
@@ -132,6 +161,8 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # export ARCH_WEBHOOK_AUTH=your_token_if_needed  # 可选，作为 body.auth
 # 如需保护 ingest 接口，开启 token（请求头需携带 Authorization: Bearer <token> 或 x-scan-token）：
 # export SCAN_INGEST_TOKEN=your_token  # MCP 端同样需设置该变量以通过校验
+# 如需保护 Guard ingest 接口，开启 token（请求头需携带 Authorization: Bearer <token> 或 x-guard-token）：
+# export GUARD_INGEST_TOKEN=your_token
 # 如需限制并发/速率（可选，0 或缺省为不限）：
 # export SCAN_CONCURRENCY_LIMIT=8
 # export ARCH_CONCURRENCY_LIMIT=4
@@ -140,6 +171,45 @@ cargo run -p gitai-cli -- web --addr 0.0.0.0:8080
 # 如需设置请求超时（毫秒，可选，0 或缺省为不限）：
 # export SCAN_TIMEOUT_MS=10000
 # export ARCH_TIMEOUT_MS=10000
+
+### 运行 SOP（MCP → Web → 查看结果）
+
+> 目标：让外部 MCP 客户端调用 tools 后，结果自动写入 Web，并在 Dashboard 中查看。
+
+1) **启动 Web（一个终端）**
+```bash
+export SCAN_STORE_PATH=/tmp/scan_results.jsonl
+export ARCH_STORE_PATH=/tmp/arch_graph.jsonl
+export GUARD_STORE_PATH=/tmp/guard_reports.jsonl
+
+# 可选：保护 ingest/results（示例使用同一个 token）
+export SCAN_INGEST_TOKEN=secret
+export GUARD_INGEST_TOKEN=secret
+export ARCH_TOKEN=secret
+
+cargo run -p gitai-cli -- web --addr 127.0.0.1:8080
+```
+
+2) **启动 MCP（Cursor/Claude Code/Codex 等 MCP 客户端配置）**
+- 将 MCP server 指向 `gitai-cli mcp`
+- 建议同时设置 webhook，把 MCP 执行结果推送到 Web：
+  - `SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest`（可选 `SCAN_INGEST_TOKEN=secret`）
+  - `ARCH_WEBHOOK_URL=http://127.0.0.1:8080/arch/graph`（可选 `ARCH_WEBHOOK_AUTH=secret`，对应 Web 的 `ARCH_TOKEN`）
+  - （可选）`GITAI_ROOT=/path/to/your/repo`（用于 `.gitaiignore` 与资源读取）
+
+3) **查看 MCP 执行结果（Web / MCP 客户端）**
+- MCP 客户端：tool 调用返回的 Text/JSON 就是结果（可直接复制 JSON）。
+- Web Dashboard：
+  - `http://127.0.0.1:8080/scan/dashboard`
+  - `http://127.0.0.1:8080/arch/dashboard`（若设置了 `ARCH_TOKEN`，可用 `?auth=secret` 或在页面输入 token 后 Connect）
+  - `http://127.0.0.1:8080/guard/dashboard`（需要 `gitai-cli guard` 推送；若设置了 `GUARD_INGEST_TOKEN`，Reload 时需 `?auth=secret`）
+
+4) **（可选）Guard 报告也写入 Web**
+```bash
+export GUARD_WEBHOOK_URL=http://127.0.0.1:8080/guard/ingest
+export GUARD_INGEST_TOKEN=secret
+cargo run -p gitai-cli -- guard
+```
 
 ### AI 工作流示例（快速体验）
 
@@ -178,6 +248,7 @@ open http://127.0.0.1:8080/arch/dashboard
 
 ### 集成冒烟脚本
 - `examples/integration_smoke.sh`：启动 web（8081）、通过 MCP webhook 写入架构图、提交一次扫描并读取结果，便于本地验证端到端链路（需 cargo、curl、jq）。
+- `examples/demo_full.py`：Python 一键演示（启动 Web + MCP，调用 tools 并写入 Web，运行 guard 并展示 dashboard）。
 
 ## 🛠️ MCP 工具集
 
@@ -189,7 +260,8 @@ GitAI 提供以下 MCP Tools：
 | `scan_opengrep`        | 扫描代码片段（优先 opengrep/semgrep-rules，失败回退 mock 关键词；`scan_file=true` 且 `code` 为空时读取 `path` 文件/目录） | Text + JSON |
 | `architecture_summary` | 依赖影响摘要（支持 `edges/files` 输入，或 `auto=true` 自动扫描多语言依赖） | Text + JSON |
 | `architecture_graph`   | 依赖图构建（支持 `edges/files` 输入，或 `auto=true` 自动扫描） | Text + JSON |
-| `validate_jsonl`       | 校验 JSONL 文件（`scan`/`arch`/`any`） | Text + JSON |
+| `github_issue_context` | 拉取 GitHub Issue 并抽取验收标准（AC/checklist），用于需求对齐 | Text + JSON |
+| `validate_jsonl`       | 校验 JSONL 文件（`scan`/`arch`/`guard`/`any`） | Text + JSON |
 | `suggest_fix`          | 基于扫描结果/可选代码片段/依赖上下文，生成 LLM 修复提示 | Text + JSON |
 
 ## 📚 开发路线图（进度）
@@ -220,6 +292,11 @@ GitAI 提供以下 MCP Tools：
 - [项目架构与工程规范](./docs/GitAI项目架构与工程规范.md)
 - [课程设计规范](./docs/GitAI课程设计规范.md)
 - [项目详细说明](./docs/GitAI项目说明.md)
+- [评审报告：现状与差距分析](./docs/评审报告_GitAI现状与差距分析.md)
+- [开发规划：路线图与任务拆解](./docs/开发规划_GitAI路线图与任务拆解.md)
+- [设计：GitHub 接口对接](./docs/设计_GitHub接口对接.md)
+- [课程路线图：模块化渐进建设](./docs/课程路线图_模块化渐进建设.md)
+- [任务拆解：GitHub 集成 Issue 草案](./docs/任务拆解_GitHub集成_Issue草案.md)
 - API 文档: `cargo doc --open`
 
 ## 🤝 贡献指南

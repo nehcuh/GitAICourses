@@ -482,7 +482,7 @@ impl Tool for ArchitectureTool {
                 "summary": summary
             });
 
-            if let Some(url) = std::env::var("ARCH_WEBHOOK_URL").ok() {
+            if let Ok(url) = std::env::var("ARCH_WEBHOOK_URL") {
                 spawn_arch_webhook(url, graph.edges.clone());
             }
 
@@ -693,7 +693,7 @@ impl Tool for ArchitectureGraphTool {
                 "auto_summary": auto_summary
             });
 
-            if let Some(url) = std::env::var("ARCH_WEBHOOK_URL").ok() {
+            if let Ok(url) = std::env::var("ARCH_WEBHOOK_URL") {
                 spawn_arch_webhook(url, graph.edges.clone());
             }
 
@@ -1357,6 +1357,7 @@ fn discover_git_changes(root: &str) -> Vec<String> {
     let root_path = PathBuf::from(root);
     let mut cmd = Command::new("git");
     cmd.current_dir(root)
+        .args(["-c", "core.quotepath=false"])
         .arg("status")
         .arg("--porcelain")
         .arg("-uall");

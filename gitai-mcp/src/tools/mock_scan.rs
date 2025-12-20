@@ -1,11 +1,14 @@
 //! Mock scan tool: returns sample vulnerabilities for demonstration.
 
 use async_trait::async_trait;
-use gitai_scanner::{MockScanner, OpengrepScanner, ScannerError, Severity, Vulnerability};
+use gitai_scanner::{
+    GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, Severity, Vulnerability,
+};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use crate::{
     error::{McpError, Result},
@@ -14,7 +17,7 @@ use crate::{
 
 const MAX_FINDINGS_IN_SUMMARY: usize = 20;
 const MAX_SCAN_FILES: usize = 200;
-const MAX_FILE_BYTES: u64 = 1 * 1024 * 1024; // 1MB per file
+const MAX_FILE_BYTES: u64 = 1024 * 1024; // 1MB per file
 const ALLOWED_EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "py", "java", "go"];
 
 pub struct MockScanTool;
@@ -83,9 +86,27 @@ impl Tool for MockScanTool {
         let code = req.code.unwrap_or_default();
         let inputs = prepare_inputs(code, req.path, scan_file)?;
 
-        let findings = tokio::task::spawn_blocking(move || scan_inputs(inputs))
-            .await
-            .map_err(|e| McpError::InternalError(e.to_string()))?;
+        let ignore_root = infer_ignore_root();
+        let ignore = ignore_root
+            .as_deref()
+            .and_then(|root| GitAiIgnore::load_from_root(root).ok().flatten());
+        let gitaiignore_warnings = ignore
+            .as_ref()
+            .map(|l| l.warnings.clone())
+            .unwrap_or_default();
+        let ignore_rules = ignore.as_ref().map(|l| l.ignore.clone());
+        let ignore_root_for_match = ignore_root.clone();
+
+        let (findings, suppressed_count) = tokio::task::spawn_blocking(move || {
+            let findings = scan_inputs(inputs);
+            if let Some(ignore) = ignore_rules {
+                let filtered = ignore.apply(findings, ignore_root_for_match.as_deref());
+                return (filtered.findings, filtered.suppressed.len());
+            }
+            (findings, 0usize)
+        })
+        .await
+        .map_err(|e| McpError::InternalError(e.to_string()))?;
 
         let files: Vec<String> = findings
             .iter()
@@ -93,7 +114,8 @@ impl Tool for MockScanTool {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let summary_text = format_scan_summary(&files, &findings);
+        let summary_text =
+            format_scan_summary(&files, &findings, suppressed_count, &gitaiignore_warnings);
         let json_text =
             serde_json::to_string_pretty(&findings).unwrap_or_else(|_| "[]".to_string());
 
@@ -253,7 +275,22 @@ fn should_ignore_dir(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-fn format_scan_summary(files: &[String], findings: &[Vulnerability]) -> String {
+fn infer_ignore_root() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("GITAI_ROOT") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    std::env::current_dir().ok()
+}
+
+fn format_scan_summary(
+    files: &[String],
+    findings: &[Vulnerability],
+    suppressed: usize,
+    gitaiignore_warnings: &[String],
+) -> String {
     let mut critical = 0usize;
     let mut high = 0usize;
     let mut medium = 0usize;
@@ -287,6 +324,18 @@ fn format_scan_summary(files: &[String], findings: &[Vulnerability]) -> String {
     lines.push(format!(
         "发现: {total}（Critical {critical} / High {high} / Medium {medium} / Low {low}）"
     ));
+    if suppressed > 0 {
+        lines.push(format!("忽略: {suppressed}（.gitaiignore）"));
+    }
+    if !gitaiignore_warnings.is_empty() {
+        lines.push("gitaiignore warnings:".to_string());
+        for w in gitaiignore_warnings.iter().take(3) {
+            lines.push(format!("- {w}"));
+        }
+        if gitaiignore_warnings.len() > 3 {
+            lines.push(format!("… omitted {}", gitaiignore_warnings.len() - 3));
+        }
+    }
 
     if total == 0 {
         lines.push("未发现问题。".to_string());

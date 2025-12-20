@@ -1078,6 +1078,70 @@ async fn test_validate_jsonl_tool() {
 }
 
 #[tokio::test]
+async fn test_validate_jsonl_guard_tool() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(JsonlValidateTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guard.jsonl");
+
+    let report = gitai_core::GuardReport {
+        version: "0.1.0".to_string(),
+        root: ".".to_string(),
+        changed_files: vec!["src/lib.rs".to_string()],
+        scanned_files: vec!["src/lib.rs".to_string()],
+        scan: gitai_core::ScanReport {
+            engine: "mock".to_string(),
+            used_fallback: true,
+            fallback_reason: Some("no opengrep".to_string()),
+            files: vec!["src/lib.rs".to_string()],
+            findings: Vec::new(),
+            suppressed: Vec::new(),
+            stats: gitai_core::FindingStats::default(),
+        },
+        architecture: None,
+        requirements: None,
+        suggest_fix: None,
+        decision: gitai_core::GuardDecision {
+            status: gitai_core::DecisionStatus::Allow,
+            fail_on: gitai_core::FailOn::High,
+            stats: gitai_core::FindingStats::default(),
+            reason: "no findings".to_string(),
+        },
+        warnings: Vec::new(),
+    };
+    let ok = serde_json::to_string(&report).unwrap();
+    std::fs::write(&path, format!("{ok}\n{{\"version\":1}}\n")).unwrap();
+
+    let params = json!({
+        "name": "validate_jsonl",
+        "arguments": {
+            "path": path.to_string_lossy(),
+            "kind": "guard"
+        }
+    });
+    let request = Request::new(38, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json.get("total").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(json.get("parsed").and_then(|v| v.as_u64()), Some(1));
+    let errors = json.get("errors").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(errors.len(), 1);
+}
+
+#[tokio::test]
 async fn test_echo_missing_message_returns_invalid_params() {
     let mut server = McpServer::with_default_config();
     server
@@ -1230,4 +1294,88 @@ async fn test_suggest_fix_generates_prompt() {
     let prompt_json = text_at(&call_result, 1);
     assert!(prompt_json.contains("RULE001"));
     assert!(prompt_json.contains("prompt"));
+}
+
+#[tokio::test]
+async fn test_suggest_fix_includes_requirements_context() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(SuggestFixTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "suggest_fix",
+        "arguments": {
+            "vulnerabilities": [{
+                "id": "RULE001",
+                "severity": "High",
+                "title": "Hardcoded password",
+                "description": "Hardcoded secret detected",
+                "remediation": "Move to secrets manager",
+                "location": {"file":"src/main.rs","line":10}
+            }],
+            "requirements": {
+                "source": "github",
+                "repo": "owner/repo",
+                "kind": "issue",
+                "number": 123,
+                "title": "Demo Issue",
+                "url": "https://github.com/owner/repo/issues/123",
+                "labels": ["course"],
+                "assignees": ["alice"],
+                "body_excerpt": "excerpt",
+                "acceptance_criteria": ["must not hardcode secrets"],
+                "truncated": false
+            },
+            "mode": "both"
+        }
+    });
+    let request = Request::new(42, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let json_text = text_at(&call_result, 1);
+    assert!(json_text.contains("must not hardcode secrets"));
+    assert!(json_text.contains("Requirement context"));
+}
+
+#[test]
+fn test_github_issue_context_tool_schema_includes_api_base() {
+    let tool = GitHubIssueContextTool::new();
+    let info = tool.info();
+    assert_eq!(info.name, "github_issue_context");
+    let required = info.input_schema.required.unwrap_or_default();
+    assert!(required.contains(&"issue".to_string()));
+    let props = info.input_schema.properties.unwrap_or_default();
+    assert!(props.contains_key("api_base"));
+    assert!(props.contains_key("repo"));
+    assert!(props.contains_key("issue"));
+}
+
+#[tokio::test]
+async fn test_github_issue_context_tool_missing_repo_returns_invalid_params() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(GitHubIssueContextTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "github_issue_context",
+        "arguments": { "issue": 123 }
+    });
+    let request = Request::new(43, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_error());
+    assert_eq!(response.error.unwrap().code, -32602);
 }

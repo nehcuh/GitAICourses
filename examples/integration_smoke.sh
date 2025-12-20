@@ -3,8 +3,7 @@ set -euo pipefail
 
 # Simple end-to-end smoke test for Web + MCP webhook integration.
 # - Starts web server on 127.0.0.1:8081 with temp JSONL stores
-# - Posts an arch graph, checks persisted file
-# - Submits a scan, checks results endpoint
+# - Calls MCP tools (architecture_graph, scan_opengrep) and checks Web endpoints
 # Requires: cargo, bash, curl, jq
 
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -31,20 +30,32 @@ echo "[2/4] health check"
 curl -s "http://$ADDR/health" | jq .
 
 echo "[3/4] post architecture graph via webhook"
-ARCH_WEBHOOK_URL="http://$ADDR/arch/graph" \
-cargo run -p gitai-cli -- mcp --once <<'EOF' >/tmp/gitai-mcp.log 2>&1
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"SmokeTest"}}}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"architecture_graph","arguments":{"edges":[{"from":"A","to":"B"},{"from":"B","to":"C"}]}}}
-EOF
+coproc MCP {
+  ARCH_WEBHOOK_URL="http://$ADDR/arch/graph" \
+  SCAN_WEBHOOK_URL="http://$ADDR/scan/ingest" \
+  cargo run -p gitai-cli -- mcp 2>/tmp/gitai-mcp.log
+}
+MCP_PID=$!
+
+send() { printf '%s\n' "$1" >&"${MCP[1]}"; }
+recv() { IFS= read -r line <&"${MCP[0]}"; echo "$line"; }
+
+send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"SmokeTest"}}}'
+recv | jq .
+
+send '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"architecture_graph","arguments":{"edges":[{"from":"A","to":"B"},{"from":"B","to":"C"}]}}}'
+recv | jq .
+
+send '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scan_opengrep","arguments":{"code":"let password = \"123\"; // TODO","path":"examples/demo.rs"}}}'
+recv | jq .
+
+kill "$MCP_PID" 2>/dev/null || true
+wait "$MCP_PID" 2>/dev/null || true
 
 echo "arch store content:"
 cat "$ARCH_STORE" || true
 
-echo "[4/4] submit scan and read results"
-curl -s -X POST -H "content-type: application/json" \
-  -d '{"code":"let password = \"123\"; // TODO","path":"examples/demo.rs"}' \
-  "http://$ADDR/scan/submit" | jq .
-
+echo "[4/4] read scan results"
 echo "latest results:"
 curl -s "http://$ADDR/scan/results?limit=5" | jq .
 

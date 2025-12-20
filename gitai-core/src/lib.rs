@@ -4,6 +4,12 @@ use petgraph::visit::{Dfs, Reversed};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+mod report;
+mod security;
+
+pub use report::*;
+pub use security::*;
+
 pub type NodeId = String;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -104,6 +110,24 @@ pub fn build_analyzer(graph: &SourceGraph) -> ImpactAnalyzer {
         analyzer.add_dependency(&edge.from, &edge.to);
     }
     analyzer
+}
+
+/// 需求上下文（v0.1：GitHub Issue 为主）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementContext {
+    pub source: String,
+    pub repo: String,
+    pub kind: String,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub labels: Vec<String>,
+    pub assignees: Vec<String>,
+    pub body_excerpt: String,
+    pub acceptance_criteria: Vec<String>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
 }
 
 #[cfg(test)]

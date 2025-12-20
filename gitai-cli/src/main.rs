@@ -2,12 +2,16 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use gitai_mcp::{
-    ArchitectureGraphTool, ArchitectureTool, EchoTool, JsonlValidateTool, McpServer, MockScanTool,
+    ArchitectureGraphTool, ArchitectureTool, EchoTool, GitHubIssueContextTool, JsonlValidateTool,
+    McpServer, MockScanTool, RequirementAlignmentPrompt, ResourceInfo, SecureFixPrompt,
     ServerConfig, SuggestFixTool, ToolRegistry, handshake::ServerCapabilities,
 };
-use gitai_web::{AppState, ArchStore, ScanStore, serve as web_serve};
+use gitai_web::{AppState, ArchStore, GuardStore, ScanStore, serve as web_serve};
 use tracing::{error, info};
 use tracing_subscriber::{EnvFilter, fmt};
+
+mod github_writeback;
+mod guard;
 
 #[derive(Parser, Debug)]
 #[command(name = "gitai-cli", about = "GitAI MCP/Web entrypoint", version, author)]
@@ -46,17 +50,22 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1:8080")]
         addr: String,
     },
+    /// 运行 Guard（扫描→结构→需求→修复提示→决策）
+    Guard(guard::GuardCmd),
 }
 
 #[tokio::main]
 async fn main() {
-    if let Err(err) = run().await {
-        eprintln!("{err}");
-        std::process::exit(1);
+    match run().await {
+        Ok(code) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
     }
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     init_tracing(&cli.log_level)?;
 
@@ -64,7 +73,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Mcp { protocol_version, name, version, once, include_git_changes } => {
             run_mcp(protocol_version, name, version, once, include_git_changes)
                 .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            Ok(0)
         }
         Commands::Web { addr } => {
             let addr: std::net::SocketAddr = addr.parse()?;
@@ -77,6 +87,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map(std::path::PathBuf::from),
                 ),
                 ingest_token: std::env::var("SCAN_INGEST_TOKEN").ok(),
+                guard_store: GuardStore::with_persistence(
+                    std::env::var("GUARD_STORE_PATH")
+                        .ok()
+                        .map(std::path::PathBuf::from),
+                ),
+                guard_token: std::env::var("GUARD_INGEST_TOKEN").ok(),
                 arch_store: Some(ArchStore::new(
                     std::env::var("ARCH_STORE_PATH")
                         .ok()
@@ -103,10 +119,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .and_then(|v| v.parse().ok()),
             };
             web_serve(addr, state).await?;
+            Ok(0)
+        }
+        Commands::Guard(cmd) => {
+            let outcome = guard::execute_guard(&cmd)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+            let mut wrote_anything = false;
+            if matches!(cmd.format, guard::OutputFormat::Human | guard::OutputFormat::Both) {
+                println!("{}", guard::render_human(&outcome.report));
+                wrote_anything = true;
+            }
+            if matches!(cmd.format, guard::OutputFormat::Json | guard::OutputFormat::Both) {
+                let json = guard::render_json(&outcome.report)?;
+                if wrote_anything {
+                    println!();
+                }
+                println!("{json}");
+            }
+            if let Some(path) = &cmd.output_json {
+                let json = guard::render_json(&outcome.report)?;
+                std::fs::write(path, json)?;
+            }
+
+            Ok(outcome.exit_code)
         }
     }
-
-    Ok(())
 }
 
 fn init_tracing(level: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -137,6 +176,7 @@ async fn run_mcp(
 
     let mut server = McpServer::new(config);
     register_default_tools(server.tool_registry_mut(), include_git_changes)?;
+    register_default_resources_and_prompts(&mut server)?;
 
     info!(%protocol_version, %name, %version, "MCP server ready on stdio");
 
@@ -164,6 +204,7 @@ fn register_default_tools(
     registry.register(Arc::new(MockScanTool::new()))?;
     registry.register(Arc::new(SuggestFixTool::new()))?;
     registry.register(Arc::new(JsonlValidateTool::new()))?;
+    registry.register(Arc::new(GitHubIssueContextTool::new()))?;
     let mut arch = ArchitectureTool::new();
     arch.set_include_git_changes(include_git_changes);
     registry.register(Arc::new(arch))?;
@@ -171,6 +212,77 @@ fn register_default_tools(
     arch_graph.set_include_git_changes(include_git_changes);
     registry.register(Arc::new(arch_graph))?;
     Ok(())
+}
+
+fn register_default_resources_and_prompts(server: &mut McpServer) -> gitai_mcp::Result<()> {
+    let root = infer_root();
+
+    server.resource_registry_mut().register_file(
+        ResourceInfo {
+            uri: "gitai://docs/project_brief".to_string(),
+            name: "Project Brief".to_string(),
+            description: Some("Repository overview (docs/PROJECT_BRIEF.md)".to_string()),
+            mime_type: Some("text/markdown".to_string()),
+        },
+        &root,
+        "docs/PROJECT_BRIEF.md",
+    )?;
+
+    server.resource_registry_mut().register_file(
+        ResourceInfo {
+            uri: "gitai://docs/course_roadmap".to_string(),
+            name: "Course Roadmap".to_string(),
+            description: Some("Course roadmap (docs/课程路线图_模块化渐进建设.md)".to_string()),
+            mime_type: Some("text/markdown".to_string()),
+        },
+        &root,
+        "docs/课程路线图_模块化渐进建设.md",
+    )?;
+
+    server.resource_registry_mut().register_file(
+        ResourceInfo {
+            uri: "gitai://docs/github_integration".to_string(),
+            name: "GitHub Integration Design".to_string(),
+            description: Some(
+                "GitHub integration design (docs/设计_GitHub接口对接.md)".to_string(),
+            ),
+            mime_type: Some("text/markdown".to_string()),
+        },
+        &root,
+        "docs/设计_GitHub接口对接.md",
+    )?;
+
+    server.resource_registry_mut().register_file(
+        ResourceInfo {
+            uri: "gitai://docs/gitaiignore".to_string(),
+            name: "False Positive Management (.gitaiignore)".to_string(),
+            description: Some(
+                "How to use .gitaiignore (docs/使用_.gitaiignore误报管理.md)".to_string(),
+            ),
+            mime_type: Some("text/markdown".to_string()),
+        },
+        &root,
+        "docs/使用_.gitaiignore误报管理.md",
+    )?;
+
+    server
+        .prompt_registry_mut()
+        .register(Arc::new(RequirementAlignmentPrompt))?;
+    server
+        .prompt_registry_mut()
+        .register(Arc::new(SecureFixPrompt))?;
+
+    Ok(())
+}
+
+fn infer_root() -> std::path::PathBuf {
+    if let Ok(v) = std::env::var("GITAI_ROOT") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return std::path::PathBuf::from(v);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -198,6 +310,32 @@ mod tests {
         match cli.command {
             Commands::Web { addr } => assert_eq!(addr, "0.0.0.0:3000"),
             _ => panic!("Expected Web command"),
+        }
+    }
+
+    #[test]
+    fn parse_guard_defaults() {
+        let cli = Cli::try_parse_from(["gitai-cli", "guard"]).unwrap();
+        match cli.command {
+            Commands::Guard(cmd) => {
+                assert_eq!(cmd.root, ".");
+                assert!(cmd.changed.is_empty());
+                assert!(!cmd.no_git_auto);
+                assert!(cmd.github_repo.is_none());
+                assert!(cmd.github_issue.is_none());
+                assert!(!cmd.github_issue_auto);
+                assert_eq!(cmd.github_issue_strategy, guard::IssueAutoStrategy::First);
+                assert!(cmd.github_api_base.is_none());
+                assert!(cmd.github_pr.is_none());
+                assert!(!cmd.github_comment);
+                assert!(!cmd.github_comment_strict);
+                assert!(!cmd.github_check);
+                assert!(!cmd.github_check_strict);
+                assert_eq!(cmd.fail_on, guard::FailOnArg::High);
+                assert_eq!(cmd.format, guard::OutputFormat::Both);
+                assert!(cmd.output_json.is_none());
+            }
+            _ => panic!("Expected Guard command"),
         }
     }
 }

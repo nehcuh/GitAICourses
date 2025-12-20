@@ -14,7 +14,10 @@
 
 pub mod error;
 pub mod handshake;
+pub mod prompt;
+pub mod prompts;
 pub mod protocol;
+pub mod resource;
 pub mod server;
 pub mod tool;
 pub mod tools;
@@ -25,14 +28,23 @@ pub use error::{McpError, Result};
 pub use handshake::{
     ClientInfo, InitializeParams, InitializeResult, ServerCapabilities, ServerInfo,
 };
+pub use prompt::{
+    GetPromptParams, GetPromptResult, ListPromptsParams, ListPromptsResult, Prompt, PromptArgument,
+    PromptInfo, PromptMessage, PromptRegistry,
+};
+pub use prompts::{RequirementAlignmentPrompt, SecureFixPrompt};
 pub use protocol::{Message, Notification, Request, RequestId, Response};
+pub use resource::{
+    ListResourcesParams, ListResourcesResult, ReadResourceParams, ReadResourceResult,
+    ResourceContent, ResourceInfo, ResourceRegistry,
+};
 pub use server::{McpServer, ServerConfig, ServerState};
 pub use tool::{
     CallToolParams, CallToolResult, InputSchema, ListToolsResult, Tool, ToolContent, ToolInfo,
     ToolRegistry,
 };
 pub use tools::{
-    ArchitectureGraphTool, ArchitectureTool, EchoTool, JsonlValidateTool, MockScanTool,
-    SuggestFixTool,
+    ArchitectureGraphTool, ArchitectureTool, EchoTool, GitHubIssueContextTool, JsonlValidateTool,
+    MockScanTool, SuggestFixTool,
 };
 pub use transport::StdioTransport;

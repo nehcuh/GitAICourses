@@ -5,9 +5,12 @@
 use crate::{
     error::{McpError, Result},
     handshake::{
-        InitializeParams, InitializeResult, ServerCapabilities, ServerInfo, ToolsCapability,
+        InitializeParams, InitializeResult, PromptsCapability, ResourcesCapability,
+        ServerCapabilities, ServerInfo, ToolsCapability,
     },
+    prompt::{GetPromptParams, ListPromptsParams, ListPromptsResult, PromptRegistry},
     protocol::{ErrorObject, Message, Notification, Request, RequestId, Response},
+    resource::{ListResourcesParams, ListResourcesResult, ReadResourceParams, ResourceRegistry},
     tool::{CallToolParams, ListToolsResult, ToolRegistry},
     transport::StdioTransport,
 };
@@ -58,6 +61,10 @@ pub struct McpServer {
     transport: StdioTransport,
     /// 工具注册表
     tool_registry: ToolRegistry,
+    /// 资源注册表
+    resource_registry: ResourceRegistry,
+    /// 提示词注册表
+    prompt_registry: PromptRegistry,
 }
 
 impl McpServer {
@@ -68,6 +75,8 @@ impl McpServer {
             state: ServerState::Uninitialized,
             transport: StdioTransport::new(),
             tool_registry: ToolRegistry::new(),
+            resource_registry: ResourceRegistry::new(),
+            prompt_registry: PromptRegistry::new(),
         }
     }
 
@@ -84,6 +93,26 @@ impl McpServer {
     /// 获取工具注册表的可变引用
     pub fn tool_registry_mut(&mut self) -> &mut ToolRegistry {
         &mut self.tool_registry
+    }
+
+    /// 获取资源注册表的可变引用
+    pub fn resource_registry_mut(&mut self) -> &mut ResourceRegistry {
+        &mut self.resource_registry
+    }
+
+    /// 获取资源注册表的引用
+    pub fn resource_registry(&self) -> &ResourceRegistry {
+        &self.resource_registry
+    }
+
+    /// 获取提示词注册表的可变引用
+    pub fn prompt_registry_mut(&mut self) -> &mut PromptRegistry {
+        &mut self.prompt_registry
+    }
+
+    /// 获取提示词注册表的引用
+    pub fn prompt_registry(&self) -> &PromptRegistry {
+        &self.prompt_registry
     }
 
     /// 获取工具注册表的引用
@@ -113,6 +142,12 @@ impl McpServer {
         let mut capabilities = self.config.capabilities.clone();
         if !self.tool_registry.is_empty() {
             capabilities.tools = Some(ToolsCapability { list_changed: Some(false) });
+        }
+        if !self.resource_registry.is_empty() {
+            capabilities.resources = Some(ResourcesCapability { list_changed: Some(false) });
+        }
+        if !self.prompt_registry.is_empty() {
+            capabilities.prompts = Some(PromptsCapability { list_changed: Some(false) });
         }
 
         // 返回初始化结果
@@ -217,6 +252,126 @@ impl McpServer {
                 match self
                     .tool_registry
                     .call(&params.name, params.arguments)
+                    .await
+                {
+                    Ok(result) => match serde_json::to_value(result) {
+                        Ok(result_value) => Response::success(request.id, result_value),
+                        Err(e) => {
+                            Response::error(request.id, ErrorObject::new(-32603, e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        Response::error(request.id, ErrorObject::new(e.error_code(), e.to_string()))
+                    }
+                }
+            }
+            "resources/list" => {
+                if self.state != ServerState::Initialized {
+                    return Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(-32002, "Server not initialized"),
+                    ));
+                }
+
+                let _params: ListResourcesParams = match request.params {
+                    Some(ref value) => serde_json::from_value(value.clone()).unwrap_or_default(),
+                    None => ListResourcesParams::default(),
+                };
+
+                let resources = self.resource_registry.list();
+                let result = ListResourcesResult { resources, next_cursor: None };
+                match serde_json::to_value(result) {
+                    Ok(result_value) => Response::success(request.id, result_value),
+                    Err(e) => Response::error(request.id, ErrorObject::new(-32603, e.to_string())),
+                }
+            }
+            "resources/read" => {
+                if self.state != ServerState::Initialized {
+                    return Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(-32002, "Server not initialized"),
+                    ));
+                }
+
+                let params: ReadResourceParams = match request.params {
+                    Some(ref value) => match serde_json::from_value(value.clone()) {
+                        Ok(params) => params,
+                        Err(e) => {
+                            return Ok(Response::error(
+                                request.id,
+                                ErrorObject::new(-32602, e.to_string()),
+                            ));
+                        }
+                    },
+                    None => {
+                        return Ok(Response::error(
+                            request.id,
+                            ErrorObject::new(-32602, "Missing params"),
+                        ));
+                    }
+                };
+
+                match self.resource_registry.read(&params.uri) {
+                    Ok(result) => match serde_json::to_value(result) {
+                        Ok(result_value) => Response::success(request.id, result_value),
+                        Err(e) => {
+                            Response::error(request.id, ErrorObject::new(-32603, e.to_string()))
+                        }
+                    },
+                    Err(e) => {
+                        Response::error(request.id, ErrorObject::new(e.error_code(), e.to_string()))
+                    }
+                }
+            }
+            "prompts/list" => {
+                if self.state != ServerState::Initialized {
+                    return Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(-32002, "Server not initialized"),
+                    ));
+                }
+
+                let _params: ListPromptsParams = match request.params {
+                    Some(ref value) => serde_json::from_value(value.clone()).unwrap_or_default(),
+                    None => ListPromptsParams::default(),
+                };
+
+                let prompts = self.prompt_registry.list();
+                let result = ListPromptsResult { prompts, next_cursor: None };
+                match serde_json::to_value(result) {
+                    Ok(result_value) => Response::success(request.id, result_value),
+                    Err(e) => Response::error(request.id, ErrorObject::new(-32603, e.to_string())),
+                }
+            }
+            "prompts/get" => {
+                if self.state != ServerState::Initialized {
+                    return Ok(Response::error(
+                        request.id,
+                        ErrorObject::new(-32002, "Server not initialized"),
+                    ));
+                }
+
+                let params: GetPromptParams = match request.params {
+                    Some(ref value) => match serde_json::from_value(value.clone()) {
+                        Ok(params) => params,
+                        Err(e) => {
+                            return Ok(Response::error(
+                                request.id,
+                                ErrorObject::new(-32602, e.to_string()),
+                            ));
+                        }
+                    },
+                    None => {
+                        return Ok(Response::error(
+                            request.id,
+                            ErrorObject::new(-32602, "Missing params"),
+                        ));
+                    }
+                };
+
+                match self
+                    .prompt_registry
+                    .get(&params.name, params.arguments)
                     .await
                 {
                     Ok(result) => match serde_json::to_value(result) {

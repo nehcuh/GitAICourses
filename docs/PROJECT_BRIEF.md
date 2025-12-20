@@ -16,6 +16,7 @@ flowchart LR
     subgraph Core Services
         C[gitai-core\n领域模型/算法]
         D[gitai-scanner\n安全扫描与规则引擎]
+        G[gitai-github\nGitHub REST Client/AC 抽取]
     end
 
     subgraph Web
@@ -29,6 +30,8 @@ flowchart LR
     A --> B
     B <--> C
     B --> D
+    B --> G
+    A --> G
     A --> E
     E <--> C
     E --> D
@@ -40,8 +43,9 @@ flowchart LR
 - `gitai-core`：纯领域逻辑、依赖图/分析算法，不含 I/O。
 - `gitai-mcp`：协议握手、工具注册与路由，向 AI 助手暴露能力。
 - `gitai-scanner`：安全规则与检测（硬编码凭据、SQLi、XSS 等）。
+- `gitai-github`：GitHub API Client（Issue/PR 读取、AC 抽取、PR comment/Check Run 写回所需 API）。
 - `gitai-web`：Axum/WS 服务层，承载仪表盘与可视化接口。
-- `gitai-cli`：命令入口（server/web 子命令），与 MCP/扫描器交互。
+- `gitai-cli`：命令入口（mcp/web/guard），负责本地/CI 场景的 guard runner 与写回。
 - `gitai-devtools`：模拟 DevOps 平台，支撑需求对齐与集成演示。
 
 ## 产品需求梳理
@@ -53,7 +57,7 @@ flowchart LR
 - **前端路线**：Vue 3 + TypeScript + Vite，承载可视化与实时状态。
 
 ## 当前进展与下一步
-- 已完成：MCP 协议握手、工具注册、stdio 传输层；多语言自动依赖解析 + 影响分析（Python 多名字/多级相对包、Java 通配/静态 import 覆盖）；Axum 仪表盘（历史+实时 SSE）、扫描/架构持久化与鉴权（ingest/arch token）、并发/速率/超时限制（`SCAN/ARCH_CONCURRENCY_LIMIT` + `SCAN/ARCH_RATE_LIMIT_PER_SEC` + `SCAN/ARCH_TIMEOUT_MS`）；基础请求日志（tracing）；Mermaid 架构可视化；AI 工作流示例脚本 `scripts/demo_workflow.sh`；架构图持久化 + SSE `/arch/events`；JSONL 校验工具；Mock 扫描新增 SQL 字符串/命令执行风险提示。
+- 已完成：MCP 协议握手、Tools/Resources/Prompts 注册（含 `resources/*`、`prompts/*` 最小实现）、stdio 传输层；多语言自动依赖解析 + 影响分析；opengrep/semgrep-rules 扫描（不可用时 fallback）；GitHub Issue 需求对齐（`RequirementContext`/AC 抽取、`github_issue_context` tool）；`gitai-cli guard`（扫描→结构→需求→修复建议→决策）；PR comment 幂等写回 + Check Run 写回；GitHub Actions 示例 workflow；Axum 仪表盘（历史+实时 SSE）、扫描/架构/guard 持久化与鉴权、并发/速率/超时限制；基础请求日志（tracing）；架构可视化（`/arch/dashboard` SVG 预览 + Mermaid 源码）；AI 工作流示例脚本 `scripts/demo_workflow.sh`；JSONL 校验工具。
 - 进行中/待办：规则进一步拓展（弱口令、更多语言特征）、生产级治理补充熔断/超时/指标上报、课程文档持续对齐。
 
 ### 短期待办（按优先级）
@@ -65,10 +69,11 @@ flowchart LR
 ### MCP 客户端排障（速查）
 - 协议版本不匹配：服务端已放宽校验，客户端若提示版本不一致，确认 CLI 版本或显式设置 `--protocol-version=2024-11-05`。
 - ENV 缺失：真实扫描需 `OPENGREP_BIN`、规则目录（默认 `~/.cache/semgrep-rules`）；Webhook 需 `SCAN_WEBHOOK_URL`；架构/扫描鉴权分别用 `ARCH_TOKEN`、`SCAN_INGEST_TOKEN`。
+- Guard→Web：如需把 `gitai-cli guard` 的报告写入 Web（`/guard/ingest`），设置 `GUARD_WEBHOOK_URL`（可选 `GUARD_INGEST_TOKEN`）。
 - 路径错误：MCP 配置中的 `command/args/cwd` 必须指向已编译的 `gitai-cli`；stdio 模式无需额外 socket。
 - `scan_opengrep` 调用提示：`code` 非空时直接扫描片段；如需读取文件/目录请设 `scan_file=true`，`code` 可为空但必须指定 `path`（文件或源代码目录）。
 - 架构自动推送：如需 MCP 将架构图推送到 Web `/arch/graph`，设置 `ARCH_WEBHOOK_URL`（可选 `ARCH_WEBHOOK_AUTH` 作为 body.auth）；否则需手动调用 Web 接口。
-- JSONL 持久化损坏：使用 `validate_jsonl` 工具检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH` 文件。
+- JSONL 持久化损坏：使用 `validate_jsonl` 工具检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH`/`GUARD_STORE_PATH` 文件。
 
 #### MCP 配置示例（Cherry/Cursor）
 ```json
@@ -99,9 +104,10 @@ flowchart LR
 
 ### 前端消费指南（SSE + REST）
 - 扫描实时流：前端可 `EventSource('/scan/events')` 订阅；若开启鉴权，在反向代理层增加 Header/token 校验。
+- Guard 实时流：`EventSource('/guard/events')` 订阅守护报告列表；历史查询 `GET /guard/results?offset=&limit=`，仪表盘 `/guard/dashboard`。
 - 架构实时流：`EventSource('/arch/events?auth=<ARCH_TOKEN>')` 获取最新边集；渲染可用 Mermaid/Graphviz，接收数据即刻增量更新。
 - 历史/分页：`GET /scan/results?offset=&limit=&severity=&path=&q=`，如启用 token 追加 `auth=<SCAN_INGEST_TOKEN>`。
-- 持久化文件校验：如发现前端读取异常，可触发 MCP `validate_jsonl` 检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH`。
+- 持久化文件校验：如发现前端读取异常，可触发 MCP `validate_jsonl` 检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH`，或 `validate_jsonl(kind=guard)` 检查 `GUARD_STORE_PATH`。
 
 #### 前端 JS 订阅示例
 ```js
