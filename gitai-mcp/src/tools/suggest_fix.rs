@@ -1,9 +1,16 @@
 use async_trait::async_trait;
+use gitai_core::graph::ast_parser::AstParser;
+use gitai_core::graph::discovery::{DiscoveryEngine, AutoDiscoveryGuardrails};
+use gitai_core::graph::parser::{BasicRegexParser, LanguageParser};
+use gitai_core::graph::{SourceGraph, build_analyzer};
 use gitai_core::RequirementContext;
 use gitai_scanner::Vulnerability;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::{
     error::{McpError, Result},
@@ -35,6 +42,8 @@ struct SuggestRequest {
     requirements: Option<RequirementContext>,
     language: Option<String>,
     mode: Option<String>,
+    resolve_downstream: Option<bool>,
+    root: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -92,6 +101,14 @@ impl Tool for SuggestFixTool {
             "mode".into(),
             json!({"type":"string","enum":["text","json","both"],"description":"Output preference (default both)."}),
         );
+        props.insert(
+            "resolve_downstream".into(),
+            json!({"type":"boolean","description":"If true, performs full project scan to find downstream dependencies (slower)."}),
+        );
+        props.insert(
+            "root".into(),
+            json!({"type":"string","description":"Optional project root path (default: auto-detect)."}),
+        );
 
         ToolInfo::new(
             "suggest_fix",
@@ -120,13 +137,105 @@ impl Tool for SuggestFixTool {
 
         let lang = req.language.take();
         let mode = req.mode.take().unwrap_or_else(|| "both".to_string());
-        let snippets = sanitize_snippets(req.code_snippets.take());
+        let resolve_down = req.resolve_downstream.unwrap_or(false);
+        let mut snippets = sanitize_snippets(req.code_snippets.take());
+        let mut dependencies = req.dependencies.take().unwrap_or_default();
+
+        // Prepare downstream analyzer if requested
+        let impact_analyzer = if resolve_down {
+            let root = if let Some(ref r) = req.root {
+                PathBuf::from(r)
+            } else {
+                find_project_root().unwrap_or_else(|| PathBuf::from("."))
+            };
+            
+            let mut engine = DiscoveryEngine::new(1000, AutoDiscoveryGuardrails::default());
+            // Register parsers
+            engine.register_parser(Arc::new(AstParser::new()));
+            engine.register_parser(Arc::new(BasicRegexParser::new()));
+            
+            let result = engine.discover(root.to_str().unwrap_or("."));
+            let mut graph = SourceGraph::new();
+            for f in result.files {
+                for dep in f.deps {
+                    graph.add_edge(f.file.clone(), dep);
+                }
+            }
+            Some(build_analyzer(&graph))
+        } else {
+            None
+        };
+
+        // Automatic context gathering
+        for v in &req.vulnerabilities {
+            let file_path = &v.location.file;
+            
+            // 1. Gather code snippet if missing
+            let has_snippet = snippets.as_ref().map_or(false, |m| m.contains_key(file_path));
+            if !has_snippet {
+                if let Some(snip) = read_snippet(file_path, v.location.line) {
+                    let map = snippets.get_or_insert_with(HashMap::new);
+                    map.insert(file_path.clone(), snip);
+                }
+            }
+
+            // 2. Gather dependencies (Upstream & Downstream)
+            // Ensure entry exists
+            let entry = dependencies.entry(file_path.clone()).or_insert_with(|| DepContext {
+                upstream: None,
+                downstream: None,
+            });
+
+            // Upstream
+            if entry.upstream.is_none() {
+                if let Some(deps) = get_imports(file_path) {
+                    entry.upstream = Some(deps);
+                }
+            }
+            
+            // Downstream
+            if let Some(analyzer) = &impact_analyzer {
+                if entry.downstream.is_none() {
+                     // The file path in vulnerability might need normalization to match discovery result
+                     // Discovery uses relative paths from root.
+                     // Vulnerability path might be relative or absolute.
+                     // Try to normalize to relative path from root if possible.
+                     // For simplicity, we assume paths are somewhat consistent or we try heuristic.
+                     
+                     // We try exact match first
+                     if let Some(impact) = analyzer.impact(file_path) {
+                         entry.downstream = Some(impact.downstream);
+                     } else {
+                         // Try relative version if file_path is absolute or vice versa?
+                         // DiscoveryEngine produces relative paths (e.g., "src/main.rs").
+                         // If file_path is "src/main.rs", it matches.
+                         // If file_path is absolute, we should strip root.
+                         let root = if let Some(r) = &req.root {
+                             PathBuf::from(r)
+                         } else {
+                             find_project_root().unwrap_or_else(|| PathBuf::from("."))
+                         };
+                         let p = Path::new(file_path);
+                         if p.is_absolute() {
+                             if let Ok(rel) = p.strip_prefix(&root) {
+                                 let rel_str = rel.to_string_lossy().replace('\\', "/");
+                                 if let Some(impact) = analyzer.impact(&rel_str) {
+                                     entry.downstream = Some(impact.downstream);
+                                 }
+                             }
+                         }
+                     }
+                }
+            }
+        }
+
+        let dependencies = if dependencies.is_empty() { None } else { Some(dependencies) };
 
         let summary = render_summary(&req.vulnerabilities, lang.as_deref());
         let prompt = render_prompt(
             &req.vulnerabilities,
             &snippets,
-            &req.dependencies,
+            &dependencies,
             &req.requirements,
             lang.as_deref(),
         );
@@ -140,7 +249,7 @@ impl Tool for SuggestFixTool {
                 "prompt": prompt,
                 "vulnerabilities": req.vulnerabilities,
                 "code_snippets": snippets,
-                "dependencies": req.dependencies,
+                "dependencies": dependencies,
                 "requirements": req.requirements,
                 "language": lang,
             });
@@ -151,6 +260,84 @@ impl Tool for SuggestFixTool {
 
         Ok(CallToolResult::success(contents))
     }
+}
+
+fn read_snippet(path_str: &str, line: u32) -> Option<String> {
+    let path = Path::new(path_str);
+    if !path.exists() {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    if total_lines == 0 {
+        return None;
+    }
+
+    // line is 1-based
+    let target_idx = (line as usize).saturating_sub(1);
+    let start = target_idx.saturating_sub(20);
+    let end = (target_idx + 20).min(total_lines);
+
+    if start >= end {
+        return None;
+    }
+
+    let snippet_lines = &lines[start..end];
+    let snippet = snippet_lines.join("\n");
+    Some(format!("// ... lines {}-{} ...\n{}", start + 1, end, snippet))
+}
+
+fn get_imports(path_str: &str) -> Option<Vec<String>> {
+    let path = Path::new(path_str);
+    if !path.exists() {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let current_dir = std::env::current_dir().ok().unwrap_or_else(|| Path::new(".").to_path_buf());
+    
+    // Determine which parser to use
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let ast_parser = AstParser::new();
+    
+    let parser: Box<dyn LanguageParser> = if ast_parser.extensions().contains(&ext) {
+        Box::new(ast_parser)
+    } else {
+        let regex_parser = BasicRegexParser::new();
+        if regex_parser.extensions().contains(&ext) {
+            Box::new(regex_parser)
+        } else {
+            return None;
+        }
+    };
+
+    if let Ok(rel) = path.strip_prefix(&current_dir) {
+        let known = HashSet::new(); 
+        return Some(parser.parse_imports(&current_dir, rel, &content, &known));
+    }
+    
+    // Fallback: use parent dir as root
+    if let Some(parent) = path.parent() {
+        if let Some(filename) = path.file_name() {
+             let known = HashSet::new();
+             return Some(parser.parse_imports(parent, Path::new(filename), &content, &known));
+        }
+    }
+    
+    None
+}
+
+fn find_project_root() -> Option<PathBuf> {
+    let mut current = std::env::current_dir().ok()?;
+    loop {
+        if current.join(".git").exists() {
+            return Some(current);
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    std::env::current_dir().ok()
 }
 
 fn sanitize_snippets(snippets: Option<HashMap<String, String>>) -> Option<HashMap<String, String>> {

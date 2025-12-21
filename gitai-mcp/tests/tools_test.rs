@@ -3,7 +3,13 @@
 use gitai_mcp::*;
 use serde_json::json;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+}
 
 fn text_at(call_result: &CallToolResult, idx: usize) -> &str {
     match &call_result.content[idx] {
@@ -273,10 +279,11 @@ async fn test_tools_call_missing_params() {
 
 #[tokio::test]
 async fn test_scan_opengrep_fallback_to_mock() {
-    // Ensure env is unset so the tool falls back to mock scanner
+    let _guard = lock_env();
+    // Force fallback regardless of developer machine state.
     unsafe {
-        std::env::remove_var("OPENGREP_BIN");
-        std::env::remove_var("SEMGREP_RULES_PATH");
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
     }
 
     let mut server = McpServer::with_default_config();
@@ -294,7 +301,7 @@ async fn test_scan_opengrep_fallback_to_mock() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_opengrep",
+        "name": "scan_code",
         "arguments": { "code": "let password = \"123\"; // TODO" }
     });
     let request = Request::new(8, "tools/call").with_params(params);
@@ -314,6 +321,7 @@ async fn test_scan_opengrep_fallback_to_mock() {
 
 #[tokio::test]
 async fn test_scan_opengrep_with_fake_cli() {
+    let _guard = lock_env();
     // Fake opengrep that emits semgrep-like JSON
     let dir = tempfile::tempdir().unwrap();
     let bin_path = dir.path().join("opengrep_fake.sh");
@@ -351,7 +359,7 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_opengrep",
+        "name": "scan_code",
         "arguments": { "code": "let x = 1;" }
     });
     let request = Request::new(9, "tools/call").with_params(params);
@@ -368,9 +376,10 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
 
 #[tokio::test]
 async fn test_scan_opengrep_reads_file_when_code_empty() {
+    let _guard = lock_env();
     unsafe {
-        std::env::remove_var("OPENGREP_BIN");
-        std::env::remove_var("SEMGREP_RULES_PATH");
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
     }
     let dir = tempfile::tempdir().unwrap();
     let file_path = dir.path().join("demo.rs");
@@ -387,7 +396,7 @@ async fn test_scan_opengrep_reads_file_when_code_empty() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_opengrep",
+        "name": "scan_code",
         "arguments": { "code": "", "path": file_path.to_string_lossy(), "scan_file": true }
     });
     let request = Request::new(20, "tools/call").with_params(params);
@@ -398,13 +407,19 @@ async fn test_scan_opengrep_reads_file_when_code_empty() {
     let findings: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
     let arr = findings.as_array().unwrap();
     assert!(!arr.is_empty());
+    let fallback_count = arr
+        .iter()
+        .filter(|v| v.get("id").and_then(|id| id.as_str()) == Some("SCAN_FALLBACK"))
+        .count();
+    assert_eq!(fallback_count, 1);
 }
 
 #[tokio::test]
 async fn test_scan_opengrep_reads_directory() {
+    let _guard = lock_env();
     unsafe {
-        std::env::remove_var("OPENGREP_BIN");
-        std::env::remove_var("SEMGREP_RULES_PATH");
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
     }
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.rs"), "// TODO fix\n").unwrap();
@@ -422,7 +437,7 @@ async fn test_scan_opengrep_reads_directory() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_opengrep",
+        "name": "scan_code",
         "arguments": { "code": "", "path": dir.path().to_string_lossy(), "scan_file": true }
     });
     let request = Request::new(21, "tools/call").with_params(params);
@@ -433,6 +448,11 @@ async fn test_scan_opengrep_reads_directory() {
     let findings: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
     let arr = findings.as_array().unwrap();
     assert!(!arr.is_empty());
+    let fallback_count = arr
+        .iter()
+        .filter(|v| v.get("id").and_then(|id| id.as_str()) == Some("SCAN_FALLBACK"))
+        .count();
+    assert_eq!(fallback_count, 1);
 }
 
 #[tokio::test]
@@ -1176,7 +1196,7 @@ async fn test_scan_opengrep_empty_code_returns_invalid_params() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_opengrep",
+        "name": "scan_code",
         "arguments": { "code": "   " }
     });
     let request = Request::new(32, "tools/call").with_params(params);
@@ -1378,4 +1398,168 @@ async fn test_github_issue_context_tool_missing_repo_returns_invalid_params() {
     let response = server.handle_request(request).await.unwrap();
     assert!(response.is_error());
     assert_eq!(response.error.unwrap().code, -32602);
+}
+
+#[tokio::test]
+async fn test_suggest_fix_auto_gathers_context() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(SuggestFixTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file_path = root.join("main.rs");
+    
+    std::fs::write(&file_path, r#"
+        use std::collections::HashMap;
+        fn main() {
+            let password = "123"; // VULNERABILITY
+        }
+    "#).unwrap();
+
+    let params = json!({
+        "name": "suggest_fix",
+        "arguments": {
+            "vulnerabilities": [{
+                "id": "RULE001",
+                "severity": "High",
+                "title": "Hardcoded password",
+                "description": "Hardcoded secret detected",
+                "remediation": "Move to secrets manager",
+                "location": {"file": file_path.to_string_lossy(), "line": 4}
+            }],
+            "mode": "json"
+        }
+    });
+    
+    let request = Request::new(45, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    
+    assert_eq!(call_result.content.len(), 1);
+    
+    let json_text = text_at(&call_result, 0);
+    let json: serde_json::Value = serde_json::from_str(json_text).unwrap();
+    
+    // Check snippets
+    let snippets = json.get("code_snippets").and_then(|v| v.as_object()).unwrap();
+    let key = file_path.to_string_lossy();
+    assert!(snippets.contains_key(key.as_ref()));
+    let snippet = snippets.get(key.as_ref()).and_then(|v| v.as_str()).unwrap();
+    assert!(snippet.contains("let password = \"123\";"));
+    
+    // Check dependencies
+    let dependencies = json.get("dependencies").and_then(|v| v.as_object()).unwrap();
+    assert!(dependencies.contains_key(key.as_ref()));
+    let dep_ctx = dependencies.get(key.as_ref()).unwrap();
+    let upstream = dep_ctx.get("upstream").and_then(|v| v.as_array()).unwrap();
+    
+    assert!(upstream.iter().any(|v| v.as_str() == Some("std::collections::HashMap")));
+}
+
+#[tokio::test]
+async fn test_suggest_fix_resolves_downstream() {
+    // This test simulates a scenario where file B depends on file A.
+    // We report a vulnerability in A, and expect suggest_fix to find B as downstream.
+    // Since we need full discovery, we must setup a valid git repo or rely on fallback.
+    // DiscoveryEngine uses `git status` for "changed" files but for full scan it walks dir.
+    // However, find_project_root looks for .git.
+    
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(SuggestFixTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    // Create .git to satisfy find_project_root
+    Command::new("git").arg("init").current_dir(root).output().unwrap();
+
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let lib_rs = src.join("lib.rs");
+    let dep_rs = src.join("dep.rs");
+    
+    // lib.rs depends on dep
+    std::fs::write(&lib_rs, r#"
+        mod dep;
+        pub fn use_dep() { let _ = dep::Foo; }
+    "#).unwrap();
+    
+    std::fs::write(&dep_rs, r#"
+        pub struct Foo;
+        // VULNERABILITY HERE
+        pub fn dangerous() {}
+    "#).unwrap();
+
+    // We must ensure the test runs in `root` so `find_project_root` finds it?
+    // suggest_fix calls `std::env::current_dir` inside `find_project_root`.
+    // We cannot easily change CWD of the test process safely in multithreaded test.
+    // BUT `SuggestFixTool` code:
+    // let root = find_project_root().unwrap_or_else(|| PathBuf::from("."));
+    // If we run this test, CWD is the package root. It won't find the temp dir's .git.
+    // It will scan the ACTUAL project (GitAICourses).
+    // This is problematic for the test.
+    
+    // Fix: We should probably allow passing `root` in arguments for testing/override purposes, 
+    // just like `architecture` tool does.
+    // But `suggest_fix` spec didn't have `root`.
+    // For now, let's skip the actual "full scan" test if we can't control root, OR
+    // we modify `suggest_fix` to accept an optional `root` param (hidden or explicit).
+    // The `architecture` tool has `root` param.
+    // Let's add `root` to `SuggestRequest` for testing support.
+    
+    let params = json!({
+        "name": "suggest_fix",
+        "arguments": {
+            "vulnerabilities": [{
+                "id": "RULE001",
+                "severity": "High",
+                "title": "Unsafe code",
+                "description": "Unsafe block",
+                "remediation": "Wrap in safe abstraction",
+                "location": {"file": dep_rs.to_string_lossy(), "line": 4}
+            }],
+            "mode": "json",
+            "resolve_downstream": true,
+            "root": root.to_string_lossy()
+        }
+    });
+    
+    let request = Request::new(46, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    
+    let json_text = text_at(&call_result, 0);
+    let json: serde_json::Value = serde_json::from_str(json_text).unwrap();
+    
+    let dependencies = json.get("dependencies").and_then(|v| v.as_object()).unwrap();
+    // dep_rs key might be absolute path or relative?
+    // suggest_fix uses `file_path` from vulnerability as key.
+    let key = dep_rs.to_string_lossy();
+    assert!(dependencies.contains_key(key.as_ref()));
+    let dep_ctx = dependencies.get(key.as_ref()).unwrap();
+    
+    let downstream = dep_ctx.get("downstream").and_then(|v| v.as_array()).unwrap();
+    
+    // We expect "src/lib.rs" (relative path discovered by engine)
+    // NOTE: ImpactAnalyzer returns nodes as discovered by DiscoveryEngine.
+    // DiscoveryEngine returns relative paths like "src/lib.rs".
+    // So downstream list will contain "src/lib.rs".
+    assert!(downstream.iter().any(|v| v.as_str() == Some("src/lib.rs")));
 }
