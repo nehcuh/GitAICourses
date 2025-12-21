@@ -185,6 +185,8 @@ fn parse_python(content: &str, root: &Path, file_path: &Path, known_files: &Hash
             // simple resolution for imported modules
             if let Some(resolved) = resolve_py_module(text, None, parent, root, known_files) {
                 imports.push(resolved);
+            } else {
+                imports.push(text.to_string());
             }
         }
     }

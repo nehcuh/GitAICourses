@@ -75,18 +75,23 @@ gitai-monorepo/
 - Rust 1.90+ (2024 Edition)
 - Node.js 18+ (前端开发)
 - Git 2.30+
+- Python 3.8+ (用于环境初始化脚本)
 
 ### 安装步骤
 
 ```bash
-# 克隆仓库
+# 1. 克隆仓库
 git clone https://github.com/yourusername/gitai.git
 cd gitai
 
-# 构建项目
+# 2. 初始化环境（安装 opengrep，配置 rules 和 queries）
+# 这将自动配置 ~/.cache/gitai/ 下的扫描规则和 Tree-sitter 查询
+python3 scripts/setup_env.py
+
+# 3. 构建项目
 cargo build --release
 
-# 运行测试
+# 4. 运行测试
 cargo test
 
 # 启动 MCP 服务器（stdio）
@@ -139,8 +144,9 @@ cargo run -p gitai-cli -- guard --github-check --github-issue "#123"
 # export OPENGREP_BIN=/path/to/opengrep
 # export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/semgrep-rules
 # 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/semgrep-rules
+# 推荐使用 scripts/setup_env.py 自动完成上述配置。
 # Web API：
-# - Scan：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/scan/events`，Dashboard `/scan/dashboard`
+# - Scan：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），`/scan/runs`（扫描 Run 列表），`/scan/history?scan_id=`（按 Run 查看历史），`/scan/suggest_fix`（POST 生成 LLM 修复提示），SSE `/scan/events`，Dashboard `/scan/dashboard`（View: Latest/History）
 # - Guard：`/guard/ingest`（POST GuardReport JSON），`/guard/results?offset=&limit=`（如配置 `GUARD_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/guard/events`，Dashboard `/guard/dashboard`
 # - Arch：`/arch/graph` + `/arch/dashboard`（本地 SVG 预览 + Mermaid 源码），SSE `/arch/events`
 # Guard→Web 使用说明：docs/使用_Web接收Guard报告.md
@@ -200,7 +206,7 @@ cargo run -p gitai-cli -- web --addr 127.0.0.1:8080
 3) **查看 MCP 执行结果（Web / MCP 客户端）**
 - MCP 客户端：tool 调用返回的 Text/JSON 就是结果（可直接复制 JSON）。
 - Web Dashboard：
-  - `http://127.0.0.1:8080/scan/dashboard`
+- `http://127.0.0.1:8080/scan/dashboard`（可切换 View: Latest/History；若设置了 `SCAN_INGEST_TOKEN`，可用 `?auth=secret` 或在页面输入 token）
   - `http://127.0.0.1:8080/arch/dashboard`（若设置了 `ARCH_TOKEN`，可用 `?auth=secret` 或在页面输入 token 后 Connect）
   - `http://127.0.0.1:8080/guard/dashboard`（需要 `gitai-cli guard` 推送；若设置了 `GUARD_INGEST_TOKEN`，Reload 时需 `?auth=secret`）
 

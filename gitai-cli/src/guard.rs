@@ -7,7 +7,7 @@ use gitai_github::RepoRef;
 use gitai_mcp::{ArchitectureTool, SuggestFixTool, tool::Tool};
 use gitai_scanner::{
     GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, Severity, SuppressedFinding,
-    Vulnerability,
+    Vulnerability, native::NativeScanner,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -95,6 +95,10 @@ pub struct GuardCmd {
     /// Lines of context around each finding (default: 3).
     #[arg(long, default_value_t = DEFAULT_SNIPPET_CONTEXT_LINES)]
     pub snippet_context: usize,
+
+    /// Enable deep downstream dependency analysis for fix suggestions (slower).
+    #[arg(long)]
+    pub resolve_downstream: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -690,15 +694,17 @@ fn scan_files(
         }
     };
 
-    let engine = if scanner.is_some() { "opengrep" } else { "mock" }.to_string();
+    let engine = if scanner.is_some() { "opengrep+native+mock" } else { "native+mock" }.to_string();
     let fallback_reason = scanner
         .as_ref()
         .map(|_| None)
-        .unwrap_or_else(|| Some("OpengrepScanner::from_env failed; used MockScanner".to_string()));
+        .unwrap_or_else(|| Some("OpengrepScanner::from_env failed; used Native+Mock".to_string()));
 
     let mut used_fallback = scanner.is_none();
     let mut findings = Vec::new();
     let mut readable_files = Vec::new();
+    
+    let native_scanner = NativeScanner::new();
 
     for rel in files {
         let path = root.join(rel);
@@ -713,19 +719,20 @@ fn scan_files(
             continue;
         }
         readable_files.push(rel.clone());
+        
+        // Always run Native + Mock
+        findings.extend(native_scanner.scan_file(&path, &content));
+        findings.extend(MockScanner::scan_snippet(&content, Some(rel)));
 
         if let Some(scanner) = &scanner {
             match scanner.scan_snippet(&content, rel) {
                 Ok(mut v) => findings.append(&mut v),
                 Err(err) => {
                     used_fallback = true;
-                    let mut v = MockScanner::scan_snippet(&content, Some(rel));
-                    v.push(fallback_error(err, rel));
-                    findings.append(&mut v);
+                    // If opengrep fails, we already ran Native+Mock, so just report the error as a finding
+                    findings.push(fallback_error(err, rel));
                 }
             }
-        } else {
-            findings.extend(MockScanner::scan_snippet(&content, Some(rel)));
         }
     }
 
@@ -773,7 +780,8 @@ fn fallback_error(err: ScannerError, path: &str) -> Vulnerability {
         severity: Severity::Low,
         title: "Opengrep unavailable, used mock rules".to_string(),
         description: format!("{err}"),
-        remediation: "Set OPENGREP_BIN and SEMGREP_RULES_PATH to enable real scanning.".to_string(),
+        remediation: "Set OPENGREP_BIN to a Semgrep-compatible opengrep/semgrep binary (supports `--config` + `--json`) and set SEMGREP_RULES_PATH to semgrep-rules. Note: `cargo install opengrep` installs a different grep-like tool and is not compatible."
+            .to_string(),
         location: gitai_scanner::Location { file: path.to_string(), line: 1 },
     }
 }
@@ -927,6 +935,8 @@ async fn run_suggest_fix(
         "dependencies": dependencies,
         "requirements": reqs,
         "mode": "both",
+        "resolve_downstream": cmd.resolve_downstream,
+        "root": cmd.root, // Pass root to help tool find project root if needed
     });
 
     let res = tool
