@@ -101,8 +101,8 @@ mod tests {
 
     #[test]
     fn test_error_display() {
-        let err = McpError::MethodNotFound("scan_code".to_string());
-        assert_eq!(err.to_string(), "Method not found: scan_code");
+        let err = McpError::MethodNotFound("scan_opengrep".to_string());
+        assert_eq!(err.to_string(), "Method not found: scan_opengrep");
     }
 
     #[test]

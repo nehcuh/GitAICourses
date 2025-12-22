@@ -7,6 +7,12 @@ use tower::ServiceExt;
 
 #[tokio::test]
 async fn submit_scan_returns_findings() {
+    // Force fallback regardless of developer machine state (opengrep + rules may exist locally).
+    unsafe {
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
+    }
+
     let state = AppState {
         name: "gitai-web-test".into(),
         version: "0.1.0".into(),
@@ -108,6 +114,13 @@ async fn list_results_respects_paging() {
     let arr = body.get("items").unwrap().as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0].get("id"), Some(&"B".into()));
+    assert_eq!(
+        arr[0]
+            .get("location")
+            .and_then(|v| v.get("line"))
+            .and_then(|v| v.as_u64()),
+        Some(2)
+    );
 }
 
 #[tokio::test]
@@ -148,6 +161,284 @@ async fn list_results_requires_auth_when_token_set() {
             Request::builder()
                 .uri("/scan/results?auth=secret")
                 .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn scan_runs_and_history_work() {
+    let store = ScanStore::default();
+    store
+        .append(vec![
+            gitai_scanner::Vulnerability {
+                id: "A".into(),
+                severity: gitai_scanner::Severity::Low,
+                title: "a".into(),
+                description: "a".into(),
+                remediation: "a".into(),
+                location: gitai_scanner::Location { file: "f".into(), line: 1 },
+            },
+            gitai_scanner::Vulnerability {
+                id: "B".into(),
+                severity: gitai_scanner::Severity::High,
+                title: "b".into(),
+                description: "b".into(),
+                remediation: "b".into(),
+                location: gitai_scanner::Location { file: "f".into(), line: 2 },
+            },
+        ])
+        .await;
+
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store,
+        ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let runs_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/scan/runs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runs_res.status(), StatusCode::OK);
+    let runs_bytes = body::to_bytes(runs_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let runs_json: serde_json::Value = serde_json::from_slice(&runs_bytes).unwrap();
+    let runs = runs_json.get("items").and_then(|v| v.as_array()).unwrap();
+    assert!(!runs.is_empty());
+    let scan_id = runs[0].get("scan_id").and_then(|v| v.as_str()).unwrap();
+
+    let history_res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/scan/history?scan_id={scan_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(history_res.status(), StatusCode::OK);
+    let history_bytes = body::to_bytes(history_res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let history_json: serde_json::Value = serde_json::from_slice(&history_bytes).unwrap();
+    let items = history_json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert!(!items.is_empty());
+    assert!(
+        items
+            .iter()
+            .all(|i| i.get("scan_id").and_then(|v| v.as_str()) == Some(scan_id))
+    );
+    assert!(items[0].get("finding").is_some());
+}
+
+#[tokio::test]
+async fn scan_runs_and_history_require_auth_when_token_set() {
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: Some("secret".into()),
+        guard_store: GuardStore::default(),
+        guard_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let unauthorized_runs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/scan/runs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized_runs.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized_runs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/scan/runs?auth=secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized_runs.status(), StatusCode::OK);
+
+    let unauthorized_history = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/scan/history")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized_history.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized_history = app
+        .oneshot(
+            Request::builder()
+                .uri("/scan/history?auth=secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(authorized_history.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn scan_suggest_fix_returns_prompt() {
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: None,
+        guard_store: GuardStore::default(),
+        guard_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let payload = r#"{
+      "vulnerability": {
+        "id":"G-002",
+        "severity":"High",
+        "title":"Possible secret in code",
+        "description":"Detected keyword 'password'",
+        "remediation":"Move secrets to env vars",
+        "location":{"file":"src/main.rs","line":7}
+      },
+      "context_lines": 2
+    }"#;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/scan/suggest_fix")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        json.get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("suggest_fix")
+    );
+    assert!(
+        json.get("payload")
+            .and_then(|p| p.get("prompt"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .contains("Findings")
+    );
+}
+
+#[tokio::test]
+async fn scan_suggest_fix_requires_auth_when_token_set() {
+    let state = AppState {
+        name: "web".into(),
+        version: "0.1.0".into(),
+        store: ScanStore::default(),
+        ingest_token: Some("secret".into()),
+        guard_store: GuardStore::default(),
+        guard_token: None,
+        arch_store: None,
+        arch_token: None,
+        scan_limit: None,
+        arch_limit: None,
+        scan_rate_limit: None,
+        arch_rate_limit: None,
+        scan_timeout_ms: None,
+        arch_timeout_ms: None,
+    };
+    let app = router(state);
+
+    let payload = r#"{
+      "vulnerability": {
+        "id":"X",
+        "severity":"Low",
+        "title":"t",
+        "description":"d",
+        "remediation":"r",
+        "location":{"file":"a","line":1}
+      }
+    }"#;
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/scan/suggest_fix")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let authorized = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/scan/suggest_fix?auth=secret")
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
                 .unwrap(),
         )
         .await

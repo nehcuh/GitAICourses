@@ -8,16 +8,20 @@ use axum::{
 };
 use futures::{Stream, StreamExt};
 use gitai_core::{GuardReport, SourceEdge, SourceGraph};
+use gitai_mcp::{SuggestFixTool, Tool, ToolContent};
 use gitai_scanner::{GitAiIgnore, MockScanner, OpengrepScanner, Severity, Vulnerability};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -56,6 +60,9 @@ pub fn router(state: AppState) -> Router {
             apply_limit(
                 Router::new()
                     .route("/results", get(list_results))
+                    .route("/history", get(list_scan_history))
+                    .route("/runs", get(list_scan_runs))
+                    .route("/suggest_fix", post(scan_suggest_fix))
                     .route("/submit", post(submit_scan))
                     .route("/ingest", post(ingest_scan))
                     .route("/events", get(scan_events))
@@ -112,18 +119,21 @@ async fn health(State(state): State<AppState>) -> Response {
 }
 
 #[derive(Serialize)]
-struct ScanResult {
-    id: String,
-    file: String,
-    line: u32,
-    severity: String,
-    title: String,
+struct ScanResponse {
+    total: usize,
+    items: Vec<Vulnerability>,
 }
 
 #[derive(Serialize)]
-struct ScanResponse {
+struct ScanHistoryResponse {
     total: usize,
-    items: Vec<ScanResult>,
+    items: Vec<ScanFindingRecord>,
+}
+
+#[derive(Serialize)]
+struct ScanRunsResponse {
+    total: usize,
+    items: Vec<ScanRunSummary>,
 }
 
 #[derive(Serialize)]
@@ -145,18 +155,112 @@ async fn list_results(
     let findings = state.store.list().await;
     let filtered = filter_findings(findings, &paging);
     let total = filtered.len();
-    let slice = paginate(filtered, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
-    let items: Vec<ScanResult> = slice
-        .into_iter()
-        .map(|f| ScanResult {
-            id: f.id,
-            file: f.location.file,
-            line: f.location.line,
-            severity: format!("{:?}", f.severity),
-            title: f.title,
-        })
-        .collect();
+    let items = paginate(filtered, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
     (StatusCode::OK, Json(ScanResponse { total, items })).into_response()
+}
+
+#[instrument]
+async fn list_scan_history(
+    State(state): State<AppState>,
+    Query(params): Query<ScanHistoryParams>,
+) -> Response {
+    if let Some(token) = &state.ingest_token
+        && !verify_auth(&params.auth, token)
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    }
+
+    let history = state.store.list_history().await;
+    let filtered = filter_history(history, &params);
+    let total = filtered.len();
+    let items = paginate(filtered, params.offset.unwrap_or(0), params.limit.unwrap_or(200));
+    (StatusCode::OK, Json(ScanHistoryResponse { total, items })).into_response()
+}
+
+#[instrument]
+async fn list_scan_runs(
+    State(state): State<AppState>,
+    Query(params): Query<ScanRunsParams>,
+) -> Response {
+    if let Some(token) = &state.ingest_token
+        && !verify_auth(&params.auth, token)
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    }
+
+    let runs = state.store.list_runs().await;
+    let filtered = filter_runs(runs, &params);
+    let total = filtered.len();
+    let items = paginate(filtered, params.offset.unwrap_or(0), params.limit.unwrap_or(50));
+    (StatusCode::OK, Json(ScanRunsResponse { total, items })).into_response()
+}
+
+#[instrument(skip(state, req))]
+async fn scan_suggest_fix(
+    State(state): State<AppState>,
+    Query(auth): Query<AuthParam>,
+    Json(req): Json<SuggestFixRequest>,
+) -> Response {
+    if let Some(token) = &state.ingest_token
+        && !verify_auth(&auth.auth, token)
+    {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    }
+
+    let context_lines = req.context_lines.unwrap_or(4).min(50);
+    let root = infer_ignore_root().unwrap_or_else(|| PathBuf::from("."));
+
+    let mut snippets = std::collections::HashMap::new();
+    if let Some(snippet) = read_snippet(
+        &root,
+        &req.vulnerability.location.file,
+        req.vulnerability.location.line,
+        context_lines,
+    ) {
+        snippets.insert(req.vulnerability.location.file.clone(), snippet);
+    }
+
+    let args = json!({
+        "vulnerabilities": vec![req.vulnerability],
+        "code_snippets": if snippets.is_empty() { None::<std::collections::HashMap<String, String>> } else { Some(snippets) },
+        "language": req.language,
+        "mode": "both",
+    });
+
+    let tool = SuggestFixTool::new();
+    let res = match tool.call(Some(args)).await {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error=%e, "suggest_fix tool failed");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"suggest_fix_failed","detail": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    let Some((summary, payload_text)) = extract_two_texts(res.content) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"unexpected suggest_fix content"})),
+        )
+            .into_response();
+    };
+
+    let payload: Value = match serde_json::from_str(&payload_text) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error=%e, "invalid suggest_fix payload json");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error":"invalid suggest_fix payload","detail": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+
+    (StatusCode::OK, Json(SuggestFixResponse { summary, payload })).into_response()
 }
 
 #[derive(Default, Deserialize, Debug)]
@@ -194,6 +298,19 @@ struct SubmitScanRequest {
     path: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SuggestFixRequest {
+    vulnerability: Vulnerability,
+    context_lines: Option<usize>,
+    language: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SuggestFixResponse {
+    summary: String,
+    payload: Value,
+}
+
 #[derive(Default, Deserialize, Debug)]
 struct PagingParams {
     offset: Option<usize>,
@@ -201,6 +318,28 @@ struct PagingParams {
     severity: Option<String>,
     path: Option<String>,
     q: Option<String>,
+    auth: Option<String>,
+}
+
+#[derive(Default, Deserialize, Debug)]
+struct ScanHistoryParams {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    severity: Option<String>,
+    path: Option<String>,
+    q: Option<String>,
+    scan_id: Option<String>,
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
+    auth: Option<String>,
+}
+
+#[derive(Default, Deserialize, Debug)]
+struct ScanRunsParams {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
     auth: Option<String>,
 }
 
@@ -344,7 +483,7 @@ async fn submit_scan(
 
     match scan {
         Ok(findings) => {
-            store.append(findings.clone()).await;
+            store.append_with_source(findings.clone(), "submit").await;
             (StatusCode::ACCEPTED, Json(findings)).into_response()
         }
         Err(err) => (
@@ -370,7 +509,7 @@ async fn ingest_scan(
     }
 
     let findings = apply_gitaiignore(req.findings);
-    state.store.append(findings).await;
+    state.store.append_with_source(findings, "ingest").await;
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "ok" }))).into_response()
 }
 
@@ -411,7 +550,8 @@ fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability
         severity: Severity::Low,
         title: "Opengrep unavailable, used mock rules".to_string(),
         description: format!("{}", err),
-        remediation: "Set OPENGREP_BIN and SEMGREP_RULES_PATH to enable real scanning.".to_string(),
+        remediation: "Set OPENGREP_BIN to a Semgrep-compatible opengrep/semgrep binary (supports `--config` + `--json`) and set SEMGREP_RULES_PATH to semgrep-rules. Note: `cargo install opengrep` installs a different grep-like tool and is not compatible."
+            .to_string(),
         location: gitai_scanner::Location { file: path.to_string(), line: 1 },
     }
 }
@@ -456,6 +596,40 @@ fn infer_ignore_root() -> Option<PathBuf> {
         }
     }
     std::env::current_dir().ok()
+}
+
+fn extract_two_texts(content: Vec<ToolContent>) -> Option<(String, String)> {
+    let mut texts = Vec::new();
+    for c in content {
+        if let ToolContent::Text { text } = c {
+            texts.push(text);
+        }
+    }
+    if texts.len() >= 2 { Some((texts.remove(0), texts.remove(0))) } else { None }
+}
+
+fn read_snippet(root: &Path, file: &str, line: u32, context_lines: usize) -> Option<String> {
+    if context_lines == 0 {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let file_path = PathBuf::from(file);
+    let abs = if file_path.is_absolute() { file_path } else { root.join(file_path) };
+    let abs = abs.canonicalize().ok()?;
+    if !abs.starts_with(&root) {
+        return None;
+    }
+    let src = std::fs::read_to_string(&abs).ok()?;
+    let start = line.saturating_sub(context_lines as u32);
+    let end = line.saturating_add(context_lines as u32);
+    let mut buf = String::new();
+    for (idx, text) in src.lines().enumerate() {
+        let ln = (idx + 1) as u32;
+        if ln >= start && ln <= end {
+            buf.push_str(&format!("{ln:>4} | {text}\n"));
+        }
+    }
+    if buf.trim().is_empty() { None } else { Some(buf) }
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -817,9 +991,11 @@ async fn arch_dashboard() -> Html<&'static str> {
 
 #[derive(Clone, Debug)]
 pub struct ScanStore {
-    inner: std::sync::Arc<Mutex<VecDeque<Vulnerability>>>,
+    inner: std::sync::Arc<Mutex<VecDeque<ScanFindingRecord>>>,
+    runs: std::sync::Arc<Mutex<VecDeque<ScanRunSummary>>>,
     watch: std::sync::Arc<tokio::sync::watch::Sender<Vec<Vulnerability>>>,
     persist_path: Option<PathBuf>,
+    persist_lock: std::sync::Arc<Mutex<()>>,
 }
 
 impl ScanStore {
@@ -827,8 +1003,10 @@ impl ScanStore {
         let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
         Self {
             inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            runs: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             watch: std::sync::Arc::new(tx),
             persist_path: None,
+            persist_lock: std::sync::Arc::new(Mutex::new(())),
         }
     }
 
@@ -836,32 +1014,67 @@ impl ScanStore {
         let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
         Self {
             inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
+            runs: std::sync::Arc::new(Mutex::new(VecDeque::new())),
             watch: std::sync::Arc::new(tx),
             persist_path: path,
+            persist_lock: std::sync::Arc::new(Mutex::new(())),
         }
     }
 
     pub async fn append(&self, findings: Vec<Vulnerability>) {
-        let last;
+        self.append_with_source(findings, "unknown").await;
+    }
+
+    pub async fn append_with_source(&self, findings: Vec<Vulnerability>, source: &str) {
+        let ts_ms = now_ms();
+        let scan_id = new_scan_id(ts_ms);
+        let run = ScanRunSummary {
+            scan_id: scan_id.clone(),
+            ts_ms,
+            source: source.to_string(),
+            findings_count: findings.len(),
+        };
+
+        let mut to_persist: Vec<ScanFindingRecord> = Vec::with_capacity(findings.len());
         {
             let mut guard = self.inner.lock().await;
-            for f in findings {
-                guard.push_back(f);
+            for (idx, finding) in findings.into_iter().enumerate() {
+                let record =
+                    ScanFindingRecord { scan_id: scan_id.clone(), ts_ms, seq: idx as u32, finding };
+                to_persist.push(record.clone());
+                guard.push_back(record);
             }
             // 可选：限制存储大小
-            const MAX_ITEMS: usize = 1000;
+            const MAX_ITEMS: usize = 2000;
             while guard.len() > MAX_ITEMS {
                 guard.pop_front();
             }
-            let snapshot: Vec<Vulnerability> = guard.iter().cloned().collect();
+            let snapshot: Vec<Vulnerability> = guard.iter().map(|r| r.finding.clone()).collect();
             let _ = self.watch.send(snapshot);
-            last = guard.back().cloned();
         }
 
-        if let (Some(path), Some(tail)) = (self.persist_path.clone(), last)
-            && let Ok(encoded) = serde_json::to_vec(&tail)
         {
-            let _ = append_line(&path, &encoded).await;
+            let mut guard = self.runs.lock().await;
+            guard.push_back(run.clone());
+            const MAX_RUNS: usize = 200;
+            while guard.len() > MAX_RUNS {
+                guard.pop_front();
+            }
+        }
+
+        if let Some(path) = self.persist_path.clone() {
+            let _lock = self.persist_lock.lock().await;
+
+            let mut lines = Vec::with_capacity(1 + to_persist.len());
+            if let Ok(encoded) = serde_json::to_vec(&ScanPersistLine::Run(run)) {
+                lines.push(encoded);
+            }
+            for record in &to_persist {
+                if let Ok(encoded) = serde_json::to_vec(&ScanPersistLine::Finding(record.clone())) {
+                    lines.push(encoded);
+                }
+            }
+            let _ = append_jsonl_batch(&path, &lines).await;
         }
     }
 
@@ -870,7 +1083,8 @@ impl ScanStore {
         let mut out = Vec::new();
 
         if let Some(path) = &self.persist_path {
-            for v in read_persisted(path).await {
+            for record in read_persisted_scan_history(path).await {
+                let v = record.finding;
                 let key = (v.id.clone(), v.location.file.clone(), v.location.line);
                 if seen.insert(key) {
                     out.push(v);
@@ -879,13 +1093,89 @@ impl ScanStore {
         }
 
         let guard = self.inner.lock().await;
-        for v in guard.iter() {
+        for record in guard.iter() {
+            let v = &record.finding;
             let key = (v.id.clone(), v.location.file.clone(), v.location.line);
             if seen.insert(key) {
                 out.push(v.clone());
             }
         }
 
+        out
+    }
+
+    async fn list_history(&self) -> Vec<ScanFindingRecord> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        if let Some(path) = &self.persist_path {
+            for record in read_persisted_scan_history(path).await {
+                let key = history_key(&record);
+                if seen.insert(key) {
+                    out.push(record);
+                }
+            }
+        }
+
+        let guard = self.inner.lock().await;
+        for record in guard.iter() {
+            let key = history_key(record);
+            if seen.insert(key) {
+                out.push(record.clone());
+            }
+        }
+
+        out.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| a.seq.cmp(&b.seq)));
+        out
+    }
+
+    async fn list_runs(&self) -> Vec<ScanRunSummary> {
+        let mut runs = HashMap::<String, ScanRunSummary>::new();
+        let mut counts = HashMap::<String, usize>::new();
+        let mut min_ts = HashMap::<String, u64>::new();
+
+        if let Some(path) = &self.persist_path {
+            for line in read_persisted_scan_lines(path).await {
+                match line {
+                    ScanPersistLine::Run(run) => {
+                        runs.insert(run.scan_id.clone(), run);
+                    }
+                    ScanPersistLine::Finding(rec) => {
+                        *counts.entry(rec.scan_id.clone()).or_insert(0) += 1;
+                        min_ts
+                            .entry(rec.scan_id.clone())
+                            .and_modify(|v| *v = (*v).min(rec.ts_ms))
+                            .or_insert(rec.ts_ms);
+                    }
+                }
+            }
+        }
+
+        let guard = self.runs.lock().await;
+        for run in guard.iter() {
+            runs.entry(run.scan_id.clone())
+                .or_insert_with(|| run.clone());
+        }
+
+        for (scan_id, count) in counts {
+            let entry = runs
+                .entry(scan_id.clone())
+                .or_insert_with(|| ScanRunSummary {
+                    scan_id: scan_id.clone(),
+                    ts_ms: min_ts.get(&scan_id).copied().unwrap_or(0),
+                    source: "unknown".to_string(),
+                    findings_count: 0,
+                });
+            if entry.findings_count == 0 {
+                entry.findings_count = count;
+            }
+            if entry.ts_ms == 0 {
+                entry.ts_ms = min_ts.get(&scan_id).copied().unwrap_or(0);
+            }
+        }
+
+        let mut out: Vec<ScanRunSummary> = runs.into_values().collect();
+        out.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
         out
     }
 
@@ -1006,7 +1296,7 @@ impl ArchStore {
     }
 }
 
-fn paginate(data: Vec<Vulnerability>, offset: usize, limit: usize) -> Vec<Vulnerability> {
+fn paginate<T>(data: Vec<T>, offset: usize, limit: usize) -> Vec<T> {
     if offset >= data.len() {
         return Vec::new();
     }
@@ -1038,6 +1328,86 @@ fn filter_findings(data: Vec<Vulnerability>, params: &PagingParams) -> Vec<Vulne
                 if !hay.contains(&q) {
                     return false;
                 }
+            }
+            true
+        })
+        .collect()
+}
+
+fn filter_history(
+    data: Vec<ScanFindingRecord>,
+    params: &ScanHistoryParams,
+) -> Vec<ScanFindingRecord> {
+    data.into_iter()
+        .filter(|r| {
+            if let Some(scan_id) = &params.scan_id
+                && r.scan_id != scan_id.trim()
+            {
+                return false;
+            }
+            true
+        })
+        .filter(|r| {
+            if let Some(since) = params.since_ms
+                && r.ts_ms < since
+            {
+                return false;
+            }
+            true
+        })
+        .filter(|r| {
+            if let Some(until) = params.until_ms
+                && r.ts_ms > until
+            {
+                return false;
+            }
+            true
+        })
+        .filter(|r| {
+            if let Some(sev) = &params.severity
+                && !format!("{:?}", r.finding.severity).eq_ignore_ascii_case(sev)
+            {
+                return false;
+            }
+            true
+        })
+        .filter(|r| {
+            if let Some(p) = &params.path
+                && !r.finding.location.file.contains(p)
+            {
+                return false;
+            }
+            true
+        })
+        .filter(|r| {
+            if let Some(q) = &params.q {
+                let q = q.to_lowercase();
+                let hay = format!("{}{}{}", r.finding.title, r.finding.description, r.finding.id)
+                    .to_lowercase();
+                if !hay.contains(&q) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+fn filter_runs(data: Vec<ScanRunSummary>, params: &ScanRunsParams) -> Vec<ScanRunSummary> {
+    data.into_iter()
+        .filter(|r| {
+            if let Some(since) = params.since_ms
+                && r.ts_ms < since
+            {
+                return false;
+            }
+            true
+        })
+        .filter(|r| {
+            if let Some(until) = params.until_ms
+                && r.ts_ms > until
+            {
+                return false;
             }
             true
         })
@@ -1283,12 +1653,13 @@ async fn scan_dashboard() -> Html<&'static str> {
     .toast.show { opacity: 1; transform: translateY(0); }
     .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
     .filters input, .filters select { background: #0b1220; color: var(--text); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 8px 10px; font-size: 13px; min-width: 150px; }
-    .btn { background: rgba(34,211,238,0.12); color: var(--accent); border: 1px solid rgba(34,211,238,0.3); border-radius: 10px; padding: 8px 12px; cursor: pointer; font-weight: 700; }
-    .btn:hover { background: rgba(34,211,238,0.18); }
-    .detail h3 { margin: 0 0 8px; }
-    .detail .section { margin-bottom: 10px; }
-    .empty { color: var(--muted); text-align: center; padding: 20px 0; }
-  </style>
+	    .btn { background: rgba(34,211,238,0.12); color: var(--accent); border: 1px solid rgba(34,211,238,0.3); border-radius: 10px; padding: 8px 12px; cursor: pointer; font-weight: 700; }
+	    .btn:hover { background: rgba(34,211,238,0.18); }
+	    .detail h3 { margin: 0 0 8px; }
+	    .detail .section { margin-bottom: 10px; }
+	    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5; color: #cbd5e1; }
+	    .empty { color: var(--muted); text-align: center; padding: 20px 0; }
+	  </style>
 </head>
 <body>
   <header>
@@ -1296,15 +1667,21 @@ async fn scan_dashboard() -> Html<&'static str> {
     <span class="pill">SSE feed</span>
   </header>
   <main>
-    <section>
-      <div class="panel" style="margin-bottom:12px;">
-        <div class="filters">
-          <select id="sev">
-            <option value="">Severity: Any</option>
-            <option value="High">High</option>
-            <option value="Medium">Medium</option>
-            <option value="Low">Low</option>
-          </select>
+		    <section>
+		      <div class="panel" style="margin-bottom:12px;">
+		        <div class="filters">
+		          <input id="auth" placeholder="auth token (optional)" />
+		          <select id="view">
+		            <option value="latest">View: Latest (dedup)</option>
+		            <option value="history">View: History (by run)</option>
+		          </select>
+		          <select id="run" style="display:none; min-width:240px;"></select>
+		          <select id="sev">
+		            <option value="">Severity: Any</option>
+		            <option value="High">High</option>
+		            <option value="Medium">Medium</option>
+	            <option value="Low">Low</option>
+	          </select>
           <input id="pathFilter" placeholder="Path contains" />
           <input id="qFilter" placeholder="Search title/desc/id" />
           <button class="btn" id="refresh">Refresh</button>
@@ -1312,109 +1689,259 @@ async fn scan_dashboard() -> Html<&'static str> {
       </div>
       <div id="list" class="grid"></div>
       <div id="empty" class="empty" style="display:none;">暂无数据</div>
-    </section>
-    <aside class="panel detail" id="detail">
-      <h3>详情</h3>
-      <div id="detail-body" class="muted">点击左侧卡片查看详情</div>
-    </aside>
-  </main>
-  <div id="toast" class="toast">Connected to /scan/events</div>
-  <script>
-    const toast = document.getElementById('toast');
-    const list = document.getElementById('list');
-    const detail = document.getElementById('detail-body');
-    const empty = document.getElementById('empty');
-    const state = { data: [], filtered: [] };
+	    </section>
+	    <aside class="panel detail" id="detail">
+	      <div class="filters" style="justify-content:space-between;">
+	        <h3 style="margin:0;">详情</h3>
+	        <button class="btn" id="aiFix">AI 修复建议</button>
+	      </div>
+	      <div id="detail-body" class="muted section">点击左侧卡片查看详情</div>
+	      <div class="section">
+	        <div class="muted" style="margin-bottom:6px;">Code snippet (from repo root)</div>
+	        <pre id="code-snippet">N/A</pre>
+	      </div>
+	      <div class="section">
+	        <div class="muted" style="margin-bottom:6px;">AI prompt (suggest_fix)</div>
+	        <pre id="ai-prompt">点击「AI 修复建议」生成提示词</pre>
+	      </div>
+	    </aside>
+	  </main>
+	  <div id="toast" class="toast">Connected to /scan/events</div>
+	  <script>
+		    const toast = document.getElementById('toast');
+		    const list = document.getElementById('list');
+		    const detail = document.getElementById('detail-body');
+		    const authEl = document.getElementById('auth');
+		    const viewEl = document.getElementById('view');
+		    const runEl = document.getElementById('run');
+		    const aiBtn = document.getElementById('aiFix');
+		    const snippetEl = document.getElementById('code-snippet');
+		    const aiPromptEl = document.getElementById('ai-prompt');
+		    const empty = document.getElementById('empty');
+		    const state = { data: [], filtered: [], selected: null, runs: [] };
+		
+		    document.getElementById('refresh').onclick = loadResults;
+		    viewEl.onchange = () => { onViewChanged(); };
+		    runEl.onchange = loadResults;
+		    document.getElementById('sev').onchange = applyFilters;
+		    document.getElementById('pathFilter').oninput = debounce(applyFilters, 200);
+		    document.getElementById('qFilter').oninput = debounce(applyFilters, 200);
+		    aiBtn.onclick = suggestFix;
+		
+		    const urlParams = new URLSearchParams(location.search);
+		    authEl.value = urlParams.get('auth') || '';
+		    viewEl.value = urlParams.get('view') || 'latest';
+		    let runFromUrl = urlParams.get('run') || '';
+		    let runFromUrlUsed = false;
+		
+		    connectSSE();
+		    onViewChanged();
 
-    document.getElementById('refresh').onclick = loadResults;
-    document.getElementById('sev').onchange = applyFilters;
-    document.getElementById('pathFilter').oninput = debounce(applyFilters, 200);
-    document.getElementById('qFilter').oninput = debounce(applyFilters, 200);
-
-    connectSSE();
-    loadResults();
-
-    function connectSSE() {
-      const evtSource = new EventSource('/scan/events');
-      evtSource.onmessage = (e) => {
-        const data = JSON.parse(e.data || '[]');
-        state.data = mergeByKey(state.data, data);
-        applyFilters();
-        ping('Updated results');
+	    function connectSSE() {
+	      const evtSource = new EventSource('/scan/events');
+	      evtSource.onmessage = (e) => {
+	        if (viewEl.value !== 'latest') return;
+	        const data = JSON.parse(e.data || '[]');
+	        state.data = mergeByKey(state.data, data);
+	        applyFilters();
+	        ping('Updated results');
       };
-      evtSource.onerror = () => { console.warn('SSE connection lost'); ping('Connection lost'); };
-    }
+	      evtSource.onerror = () => { console.warn('SSE connection lost'); ping('Connection lost'); };
+	    }
 
-    async function loadResults() {
-      const params = new URLSearchParams();
-      params.set('limit', '200');
-      const sev = document.getElementById('sev').value;
-      const path = document.getElementById('pathFilter').value;
-      const q = document.getElementById('qFilter').value;
-      if (sev) params.set('severity', sev);
-      if (path) params.set('path', path);
-      if (q) params.set('q', q);
-      const res = await fetch('/scan/results?' + params.toString());
-      const json = await res.json();
-      state.data = json.items || [];
-      applyFilters();
-      ping('Loaded history');
-    }
+		    async function onViewChanged() {
+		      const mode = viewEl.value;
+		      if (mode === 'history') {
+		        runEl.style.display = 'inline-block';
+		        await loadRuns();
+		        if (runFromUrl && !runFromUrlUsed) {
+		          runEl.value = runFromUrl;
+		          runFromUrlUsed = true;
+		        }
+		        if (!runEl.value && runEl.options.length) {
+		          runEl.value = runEl.options[0].value;
+		        }
+		      } else {
+		        runEl.style.display = 'none';
+		      }
+		      loadResults();
+		    }
 
-    function applyFilters() {
-      const sev = document.getElementById('sev').value.toLowerCase();
-      const path = document.getElementById('pathFilter').value.toLowerCase();
-      const q = document.getElementById('qFilter').value.toLowerCase();
-      state.filtered = state.data.filter(f => {
-        const sevOk = !sev || (f.severity || '').toLowerCase() === sev;
-        const pathOk = !path || (f.location && f.location.file || '').toLowerCase().includes(path);
-        const text = `${f.title||''} ${f.description||''} ${f.id||''}`.toLowerCase();
-        const qOk = !q || text.includes(q);
-        return sevOk && pathOk && qOk;
-      });
-      render(state.filtered);
-    }
+		    async function loadRuns() {
+		      const params = new URLSearchParams();
+		      params.set('limit', '50');
+		      const auth = (authEl.value || '').trim();
+		      if (auth) params.set('auth', auth);
+		      const res = await fetch('/scan/runs?' + params.toString());
+		      const json = await res.json();
+		      if (!res.ok) {
+		        ping(json.error || 'Load runs failed');
+		        runEl.innerHTML = '';
+		        const opt = document.createElement('option');
+		        opt.value = '';
+		        opt.textContent = 'Load runs failed';
+		        runEl.appendChild(opt);
+		        return;
+		      }
+		      const runs = json.items || [];
+		      state.runs = runs;
+		      runEl.innerHTML = '';
+		      runs.forEach(r => {
+		        const opt = document.createElement('option');
+		        const date = r.ts_ms ? new Date(r.ts_ms).toLocaleString() : 'unknown time';
+		        opt.value = r.scan_id || '';
+		        opt.textContent = `${date} · ${r.scan_id} · ${r.source || 'unknown'} · ${r.findings_count || 0} findings`;
+		        runEl.appendChild(opt);
+		      });
+		      if (!runs.length) {
+		        const opt = document.createElement('option');
+		        opt.value = '';
+		        opt.textContent = 'No runs yet';
+		        runEl.appendChild(opt);
+		      }
+		    }
 
-    function render(items) {
-      list.innerHTML = '';
-      if (!items.length) {
-        empty.style.display = 'block';
-        detail.innerHTML = '<span class="muted">无匹配结果</span>';
-        return;
-      } else {
-        empty.style.display = 'none';
-      }
-      items.forEach(f => {
-        const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
-        const card = document.createElement('div');
-        const sev = f.severity || 'Info';
-        card.className = 'card';
-        card.innerHTML = `
-          <div class="meta"><span class="sev ${sev}">${sev}</span><span>${loc}</span></div>
-          <p class="title">${f.title || f.id}</p>
-          <div class="muted">${f.description || ''}</div>
-        `;
-        card.onclick = () => showDetail(f);
-        list.appendChild(card);
-      });
-      showDetail(items[0]);
-    }
+		    async function loadResults() {
+		      const params = new URLSearchParams();
+		      params.set('limit', '200');
+		      const auth = (authEl.value || '').trim();
+	      if (auth) params.set('auth', auth);
+	      const sev = document.getElementById('sev').value;
+	      const path = document.getElementById('pathFilter').value;
+		      const q = document.getElementById('qFilter').value;
+		      if (sev) params.set('severity', sev);
+		      if (path) params.set('path', path);
+		      if (q) params.set('q', q);
 
-    function showDetail(f) {
-      const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
-      detail.innerHTML = `
-        <div class="section"><strong>${f.title || f.id}</strong></div>
-        <div class="section muted">${loc}</div>
-        <div class="section">${f.description || 'No description'}</div>
-        <div class="section"><span class="muted">Remediation:</span><br>${f.remediation || 'N/A'}</div>
-        <div class="section muted">Severity: ${f.severity || 'Info'}</div>
-      `;
-    }
+		      const mode = viewEl.value;
+		      let url = '/scan/results?' + params.toString();
+		      if (mode === 'history') {
+		        const scanId = (runEl.value || '').trim();
+		        if (scanId) params.set('scan_id', scanId);
+		        url = '/scan/history?' + params.toString();
+		      }
+		      const res = await fetch(url);
+		      const json = await res.json();
+		      if (!res.ok) {
+		        ping(json.error || 'Load failed');
+		        state.data = [];
+	        render([]);
+		        return;
+		      }
+		      state.data = json.items || [];
+		      applyFilters();
+		      ping(mode === 'history' ? 'Loaded run history' : 'Loaded history');
+		    }
 
-    function mergeByKey(prev, incoming) {
-      const map = new Map();
-      prev.forEach(f => map.set(key(f), f));
-      incoming.forEach(f => map.set(key(f), f));
+	    function applyFilters() {
+	      const sev = document.getElementById('sev').value.toLowerCase();
+	      const path = document.getElementById('pathFilter').value.toLowerCase();
+	      const q = document.getElementById('qFilter').value.toLowerCase();
+	      state.filtered = state.data.filter(item => {
+	        const f = unwrap(item);
+	        const sevOk = !sev || (f.severity || '').toLowerCase() === sev;
+	        const pathOk = !path || (f.location && f.location.file || '').toLowerCase().includes(path);
+	        const text = `${f.title||''} ${f.description||''} ${f.id||''}`.toLowerCase();
+	        const qOk = !q || text.includes(q);
+	        return sevOk && pathOk && qOk;
+	      });
+	      render(state.filtered);
+	    }
+
+	    function render(items) {
+	      list.innerHTML = '';
+	      if (!items.length) {
+	        empty.style.display = 'block';
+	        detail.innerHTML = '<span class="muted">无匹配结果</span>';
+	        return;
+	      } else {
+	        empty.style.display = 'none';
+	      }
+	      items.forEach(item => {
+	        const f = unwrap(item);
+	        const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+	        const card = document.createElement('div');
+	        const sev = f.severity || 'Info';
+	        const stamp = item && item.ts_ms ? new Date(item.ts_ms).toLocaleString() : '';
+	        const run = item && item.scan_id ? item.scan_id : '';
+	        const extra = stamp && run ? `${stamp} · ${run}` : (stamp || run);
+	        card.className = 'card';
+	        card.innerHTML = `
+	          <div class="meta"><span class="sev ${sev}">${sev}</span><span>${loc}</span>${extra ? `<span>${extra}</span>` : ''}</div>
+	          <p class="title">${f.title || f.id}</p>
+	          <div class="muted">${f.description || ''}</div>
+	        `;
+	        card.onclick = () => showDetail(item);
+	        list.appendChild(card);
+	      });
+	      showDetail(items[0]);
+	    }
+
+		    function showDetail(item) {
+		      const f = unwrap(item);
+		      const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+		      const stamp = item && item.ts_ms ? new Date(item.ts_ms).toLocaleString() : '';
+		      const run = item && item.scan_id ? item.scan_id : '';
+		      state.selected = item;
+		      snippetEl.textContent = 'N/A';
+		      aiPromptEl.textContent = '点击「AI 修复建议」生成提示词';
+		      detail.innerHTML = `
+		        <div class="section"><strong>${f.title || f.id}</strong></div>
+		        <div class="section muted">${loc}</div>
+		        ${run ? `<div class="section muted">Run: ${run}</div>` : ''}
+		        ${stamp ? `<div class="section muted">Seen: ${stamp}</div>` : ''}
+		        <div class="section">${f.description || 'No description'}</div>
+		        <div class="section"><span class="muted">Remediation:</span><br>${f.remediation || 'N/A'}</div>
+		        <div class="section muted">Severity: ${f.severity || 'Info'}</div>
+		      `;
+		    }
+		
+		    async function suggestFix() {
+		      if (!state.selected) {
+		        ping('No selection');
+		        return;
+		      }
+		      const vuln = unwrap(state.selected);
+		      const auth = (authEl.value || '').trim();
+		      const url = auth
+		        ? `/scan/suggest_fix?auth=${encodeURIComponent(auth)}`
+		        : '/scan/suggest_fix';
+	      aiPromptEl.textContent = 'Loading...';
+	      snippetEl.textContent = 'Loading...';
+	      try {
+		        const res = await fetch(url, {
+		          method: 'POST',
+		          headers: { 'content-type': 'application/json' },
+		          body: JSON.stringify({ vulnerability: vuln, context_lines: 4 }),
+		        });
+	        const json = await res.json();
+	        if (!res.ok) {
+	          aiPromptEl.textContent = `Error: ${json.error || res.statusText}`;
+	          snippetEl.textContent = 'N/A';
+	          ping('Error');
+	          return;
+	        }
+	        const payload = json.payload || {};
+	        aiPromptEl.textContent = payload.prompt || '(missing prompt)';
+	        const snips = payload.code_snippets || {};
+	        const keys = Object.keys(snips);
+	        snippetEl.textContent = keys.length ? (snips[keys[0]] || 'N/A') : 'N/A';
+	        ping('Generated');
+	      } catch (e) {
+	        aiPromptEl.textContent = 'Error: ' + e;
+	        snippetEl.textContent = 'N/A';
+	        ping('Error');
+		      }
+		    }
+
+		    function unwrap(item) {
+		      return item && item.finding ? item.finding : item;
+		    }
+
+	    function mergeByKey(prev, incoming) {
+	      const map = new Map();
+	      prev.forEach(f => map.set(key(f), f));
+	      incoming.forEach(f => map.set(key(f), f));
       return Array.from(map.values());
     }
 
@@ -1454,20 +1981,110 @@ async fn append_line(path: &PathBuf, payload: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn read_persisted(path: &PathBuf) -> Vec<Vulnerability> {
+async fn append_jsonl_batch(path: &PathBuf, lines: &[Vec<u8>]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .await?;
+    for line in lines {
+        file.write_all(line).await?;
+        file.write_all(b"\n").await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ScanRunSummary {
+    scan_id: String,
+    ts_ms: u64,
+    source: String,
+    findings_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ScanFindingRecord {
+    scan_id: String,
+    ts_ms: u64,
+    seq: u32,
+    finding: Vulnerability,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ScanPersistLine {
+    Run(ScanRunSummary),
+    Finding(ScanFindingRecord),
+}
+
+static SCAN_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn new_scan_id(ts_ms: u64) -> String {
+    let seq = SCAN_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("scan-{ts_ms}-{seq}")
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_else(|_| Duration::from_secs(0))
+        .as_millis() as u64
+}
+
+fn history_key(record: &ScanFindingRecord) -> (String, String, String, u32, u32) {
+    (
+        record.scan_id.clone(),
+        record.finding.id.clone(),
+        record.finding.location.file.clone(),
+        record.finding.location.line,
+        record.seq,
+    )
+}
+
+fn parse_scan_persist_line(line: &str) -> Option<ScanPersistLine> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Ok(parsed) = serde_json::from_str::<ScanPersistLine>(trimmed) {
+        return Some(parsed);
+    }
+
+    match serde_json::from_str::<Vulnerability>(trimmed) {
+        Ok(v) => Some(ScanPersistLine::Finding(ScanFindingRecord {
+            scan_id: "legacy".to_string(),
+            ts_ms: 0,
+            seq: 0,
+            finding: v,
+        })),
+        Err(e) => {
+            warn!("Skip corrupted persisted line: {}", e);
+            None
+        }
+    }
+}
+
+async fn read_persisted_scan_lines(path: &PathBuf) -> Vec<ScanPersistLine> {
     match tokio::fs::read_to_string(path).await {
         Ok(content) => content
             .lines()
-            .filter_map(|line| match serde_json::from_str::<Vulnerability>(line) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    warn!("Skip corrupted persisted line: {}", e);
-                    None
-                }
-            })
+            .filter_map(parse_scan_persist_line)
             .collect(),
         Err(_) => Vec::new(),
     }
+}
+
+async fn read_persisted_scan_history(path: &PathBuf) -> Vec<ScanFindingRecord> {
+    read_persisted_scan_lines(path)
+        .await
+        .into_iter()
+        .filter_map(|line| match line {
+            ScanPersistLine::Run(_) => None,
+            ScanPersistLine::Finding(r) => Some(r),
+        })
+        .collect()
 }
 
 fn read_persisted_edges(path: &PathBuf) -> std::io::Result<Vec<SourceEdge>> {

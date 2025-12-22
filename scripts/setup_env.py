@@ -5,7 +5,7 @@ GitAI Environment Setup Script
 This script checks and configures the environment for GitAI:
 1. Checks if Opengrep (scan-opengrep) is installed.
 2. Checks/Downloads Semgrep rules to ~/.cache/gitai/semgrep-rules.
-3. Checks/Writes default Tree-sitter queries to ~/.cache/gitai/queries.
+3. Checks/Writes default Tree-sitter queries to ~/.cache/gitai/queries (or $GITAI_QUERIES_DIR).
 
 Usage:
     python3 scripts/setup_env.py
@@ -21,11 +21,11 @@ from pathlib import Path
 # --- Configuration ---
 CACHE_DIR = Path.home() / ".cache" / "gitai"
 RULES_DIR = CACHE_DIR / "semgrep-rules"
-QUERIES_DIR = CACHE_DIR / "queries"
+QUERIES_DIR = Path(os.environ.get("GITAI_QUERIES_DIR", str(CACHE_DIR / "queries")))
 
-# Default Tree-sitter queries (embedded here for bootstrapping)
+# Default Tree-sitter import queries (embedded here for bootstrapping)
 # These match the defaults in gitai-core/src/graph/ast_parser.rs
-DEFAULT_QUERIES = {
+DEFAULT_IMPORT_QUERIES = {
     "rust": """
 (use_declaration
     argument: (scoped_identifier) @import)
@@ -59,6 +59,29 @@ DEFAULT_QUERIES = {
     source: (string) @import)
 """
 }
+
+# Rust symbol-level queries (v3 semantic graph)
+# These match the defaults in gitai-core/src/graph/rust_semantic.rs
+DEFAULT_RUST_SYMBOLS_QUERY = r"""
+; Function/method definitions
+(function_item
+  name: (identifier) @symbol.name) @symbol.def
+"""
+
+DEFAULT_RUST_CALLS_QUERY = r"""
+; Direct function call: foo()
+(call_expression
+  function: (identifier) @call.name) @call.expr
+
+; Qualified call: foo::bar()
+(call_expression
+  function: (scoped_identifier) @call.name) @call.expr
+
+; Method call: foo.bar()
+(call_expression
+  function: (field_expression
+    field: (field_identifier) @call.name)) @call.expr
+"""
 
 # Example Semgrep rule URL (using a popular open source set or a placeholder)
 # For now, we'll download a basic security set if possible, or just create a placeholder
@@ -116,7 +139,7 @@ def setup_queries():
         print_status(f"Failed to clone/update nvim-treesitter: {e}", "WARN")
         runtime_queries = None
 
-    for lang, default_import_query in DEFAULT_QUERIES.items():
+    for lang, default_import_query in DEFAULT_IMPORT_QUERIES.items():
         lang_dir = QUERIES_DIR / lang
         lang_dir.mkdir(exist_ok=True)
         
@@ -135,6 +158,19 @@ def setup_queries():
         if not import_file.exists():
             print_status(f"Writing default imports.scm for {lang}...", "INFO")
             import_file.write_text(default_import_query.strip() + "\n")
+
+    # Rust symbol-level query pack (v3)
+    rust_dir = QUERIES_DIR / "rust"
+    rust_dir.mkdir(exist_ok=True)
+    symbols_file = rust_dir / "symbols.scm"
+    if not symbols_file.exists():
+        print_status("Writing default symbols.scm for rust...", "INFO")
+        symbols_file.write_text(DEFAULT_RUST_SYMBOLS_QUERY.strip() + "\n")
+
+    calls_file = rust_dir / "calls.scm"
+    if not calls_file.exists():
+        print_status("Writing default calls.scm for rust...", "INFO")
+        calls_file.write_text(DEFAULT_RUST_CALLS_QUERY.strip() + "\n")
 
     print_status(f"Queries configured in {QUERIES_DIR}", "OK")
 

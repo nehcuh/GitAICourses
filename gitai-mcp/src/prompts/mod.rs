@@ -1,5 +1,6 @@
 //! Built-in MCP prompts (templates) for external LLM clients.
 
+use crate::config::PromptsConfig;
 use crate::error::{McpError, Result};
 use crate::prompt::{GetPromptResult, Prompt, PromptArgument, PromptInfo, PromptMessage};
 use async_trait::async_trait;
@@ -43,19 +44,12 @@ impl Prompt for RequirementAlignmentPrompt {
         let args: RequirementAlignmentArgs =
             serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
 
+        let config = PromptsConfig::load();
+        let cfg = &config.requirements_alignment;
+
         let mut text = String::new();
-        text.push_str("You are implementing a change for a requirement.\n\n");
-        text.push_str("Goals:\n");
-        text.push_str("1) Match the acceptance criteria (AC) precisely.\n");
-        text.push_str("2) Avoid scope creep.\n");
-        text.push_str("3) If AC is missing/ambiguous, ask clarifying questions.\n\n");
-        text.push_str("Process:\n");
-        text.push_str("- If `RequirementContext` is not provided, fetch it first via `github_issue_context`.\n");
-        text.push_str("- Convert AC items into a checklist.\n");
-        text.push_str(
-            "- For each checklist item: point to the exact code change that satisfies it.\n",
-        );
-        text.push_str("- If something cannot be satisfied with the current diff, explain and propose next steps.\n\n");
+        text.push_str(&cfg.header);
+        text.push_str("\n\n");
 
         if let Some(issue_ref) = args.issue_ref.as_deref().filter(|s| !s.trim().is_empty()) {
             text.push_str("Issue:\n");
@@ -118,23 +112,16 @@ impl Prompt for SecureFixPrompt {
         let args: SecureFixArgs =
             serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
 
+        let config = PromptsConfig::load();
+        let cfg = &config.secure_fix;
+
         let mut text = String::new();
-        text.push_str("You are a secure coding assistant.\n\n");
-        text.push_str("Rules:\n");
-        text.push_str("- Do not assume missing context.\n");
-        text.push_str("- Prefer minimal, targeted changes.\n");
-        text.push_str("- Preserve behavior unless the requirement says otherwise.\n");
-        text.push_str("- Add tests when appropriate.\n\n");
-        text.push_str("Suggested workflow (using GitAI tools):\n");
-        text.push_str(
-            "1) If findings are missing: call `scan_opengrep` on the changed files/snippet.\n",
-        );
-        text.push_str("2) Call `architecture_summary` to understand blast radius.\n");
-        text.push_str("3) If requirements are missing: call `github_issue_context`.\n");
-        text.push_str(
-            "4) Call `suggest_fix` with vulnerabilities + requirements + architecture summary.\n",
-        );
-        text.push_str("5) Produce a patch and explain how it fixes each finding.\n\n");
+        text.push_str(&cfg.role);
+        text.push_str("\n\n");
+        text.push_str(&cfg.rules);
+        text.push_str("\n\n");
+        text.push_str(&cfg.workflow);
+        text.push_str("\n\n");
 
         if let Some(rc) = args
             .requirement_context_json

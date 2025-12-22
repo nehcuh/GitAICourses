@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use gitai_core::RequirementContext;
 use gitai_core::graph::ast_parser::AstParser;
-use gitai_core::graph::discovery::{DiscoveryEngine, AutoDiscoveryGuardrails};
+use gitai_core::graph::discovery::{AutoDiscoveryGuardrails, DiscoveryEngine};
 use gitai_core::graph::parser::{BasicRegexParser, LanguageParser};
 use gitai_core::graph::{SourceGraph, build_analyzer};
-use gitai_core::RequirementContext;
 use gitai_scanner::Vulnerability;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::{
+    config::PromptsConfig,
     error::{McpError, Result},
     tool::{CallToolResult, InputSchema, Tool, ToolContent, ToolInfo},
 };
@@ -148,12 +149,12 @@ impl Tool for SuggestFixTool {
             } else {
                 find_project_root().unwrap_or_else(|| PathBuf::from("."))
             };
-            
+
             let mut engine = DiscoveryEngine::new(1000, AutoDiscoveryGuardrails::default());
             // Register parsers
             engine.register_parser(Arc::new(AstParser::new()));
             engine.register_parser(Arc::new(BasicRegexParser::new()));
-            
+
             let result = engine.discover(root.to_str().unwrap_or("."));
             let mut graph = SourceGraph::new();
             for f in result.files {
@@ -169,62 +170,53 @@ impl Tool for SuggestFixTool {
         // Automatic context gathering
         for v in &req.vulnerabilities {
             let file_path = &v.location.file;
-            
+
             // 1. Gather code snippet if missing
-            let has_snippet = snippets.as_ref().map_or(false, |m| m.contains_key(file_path));
-            if !has_snippet {
-                if let Some(snip) = read_snippet(file_path, v.location.line) {
-                    let map = snippets.get_or_insert_with(HashMap::new);
-                    map.insert(file_path.clone(), snip);
-                }
+            let has_snippet = snippets.as_ref().is_some_and(|m| m.contains_key(file_path));
+            if !has_snippet && let Some(snip) = read_snippet(file_path, v.location.line) {
+                let map = snippets.get_or_insert_with(HashMap::new);
+                map.insert(file_path.clone(), snip);
             }
 
             // 2. Gather dependencies (Upstream & Downstream)
             // Ensure entry exists
-            let entry = dependencies.entry(file_path.clone()).or_insert_with(|| DepContext {
-                upstream: None,
-                downstream: None,
-            });
+            let entry = dependencies
+                .entry(file_path.clone())
+                .or_insert_with(|| DepContext { upstream: None, downstream: None });
 
             // Upstream
-            if entry.upstream.is_none() {
-                if let Some(deps) = get_imports(file_path) {
-                    entry.upstream = Some(deps);
-                }
+            if entry.upstream.is_none()
+                && let Some(deps) = get_imports(file_path)
+            {
+                entry.upstream = Some(deps);
             }
-            
+
             // Downstream
-            if let Some(analyzer) = &impact_analyzer {
-                if entry.downstream.is_none() {
-                     // The file path in vulnerability might need normalization to match discovery result
-                     // Discovery uses relative paths from root.
-                     // Vulnerability path might be relative or absolute.
-                     // Try to normalize to relative path from root if possible.
-                     // For simplicity, we assume paths are somewhat consistent or we try heuristic.
-                     
-                     // We try exact match first
-                     if let Some(impact) = analyzer.impact(file_path) {
-                         entry.downstream = Some(impact.downstream);
-                     } else {
-                         // Try relative version if file_path is absolute or vice versa?
-                         // DiscoveryEngine produces relative paths (e.g., "src/main.rs").
-                         // If file_path is "src/main.rs", it matches.
-                         // If file_path is absolute, we should strip root.
-                         let root = if let Some(r) = &req.root {
-                             PathBuf::from(r)
-                         } else {
-                             find_project_root().unwrap_or_else(|| PathBuf::from("."))
-                         };
-                         let p = Path::new(file_path);
-                         if p.is_absolute() {
-                             if let Ok(rel) = p.strip_prefix(&root) {
-                                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                                 if let Some(impact) = analyzer.impact(&rel_str) {
-                                     entry.downstream = Some(impact.downstream);
-                                 }
-                             }
-                         }
-                     }
+            if let Some(analyzer) = &impact_analyzer
+                && entry.downstream.is_none()
+            {
+                // The file path in vulnerability might need normalization to match discovery result
+                // (DiscoveryEngine uses relative paths from root).
+
+                // Exact match first.
+                if let Some(impact) = analyzer.impact(file_path) {
+                    entry.downstream = Some(impact.upstream);
+                } else {
+                    // If file_path is absolute, strip root to get the relative path.
+                    let root = if let Some(r) = &req.root {
+                        PathBuf::from(r)
+                    } else {
+                        find_project_root().unwrap_or_else(|| PathBuf::from("."))
+                    };
+                    let p = Path::new(file_path);
+                    if p.is_absolute()
+                        && let Ok(rel) = p.strip_prefix(&root)
+                    {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        if let Some(impact) = analyzer.impact(&rel_str) {
+                            entry.downstream = Some(impact.upstream);
+                        }
+                    }
                 }
             }
         }
@@ -294,12 +286,14 @@ fn get_imports(path_str: &str) -> Option<Vec<String>> {
         return None;
     }
     let content = fs::read_to_string(path).ok()?;
-    let current_dir = std::env::current_dir().ok().unwrap_or_else(|| Path::new(".").to_path_buf());
-    
+    let current_dir = std::env::current_dir()
+        .ok()
+        .unwrap_or_else(|| Path::new(".").to_path_buf());
+
     // Determine which parser to use
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let ast_parser = AstParser::new();
-    
+
     let parser: Box<dyn LanguageParser> = if ast_parser.extensions().contains(&ext) {
         Box::new(ast_parser)
     } else {
@@ -312,18 +306,18 @@ fn get_imports(path_str: &str) -> Option<Vec<String>> {
     };
 
     if let Ok(rel) = path.strip_prefix(&current_dir) {
-        let known = HashSet::new(); 
+        let known = HashSet::new();
         return Some(parser.parse_imports(&current_dir, rel, &content, &known));
     }
-    
+
     // Fallback: use parent dir as root
-    if let Some(parent) = path.parent() {
-        if let Some(filename) = path.file_name() {
-             let known = HashSet::new();
-             return Some(parser.parse_imports(parent, Path::new(filename), &content, &known));
-        }
+    if let Some(parent) = path.parent()
+        && let Some(filename) = path.file_name()
+    {
+        let known = HashSet::new();
+        return Some(parser.parse_imports(parent, Path::new(filename), &content, &known));
     }
-    
+
     None
 }
 
@@ -384,13 +378,14 @@ fn render_prompt(
     reqs: &Option<RequirementContext>,
     lang: Option<&str>,
 ) -> String {
+    let config = PromptsConfig::load();
+    let cfg = &config.suggest_fix;
+
     let mut prompt = String::new();
-    prompt.push_str(
-        "You are a senior application security engineer. Produce targeted fix guidance.\n",
-    );
-    prompt.push_str("- For each finding: explain root cause, propose fix steps, and show minimal code change or pseudo-diff.\n");
-    prompt.push_str("- Do not invent code beyond provided snippets. If insufficient context, state what is missing.\n");
-    prompt.push_str("- Keep output concise, structured per finding.\n\n");
+    prompt.push_str(&cfg.role);
+    prompt.push('\n');
+    prompt.push_str(&cfg.instructions);
+    prompt.push_str("\n\n");
 
     if let Some(lang) = lang {
         prompt.push_str(&format!("Language/framework hint: {lang}\n\n"));
@@ -456,7 +451,8 @@ fn render_prompt(
         }
     }
 
-    prompt.push_str("\nOutput format: list findings with fix summary and code suggestions (text or pseudo-diff). If unsure, ask for more context.");
+    prompt.push('\n');
+    prompt.push_str(&cfg.output_format);
     prompt
 }
 

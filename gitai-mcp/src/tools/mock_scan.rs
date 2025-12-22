@@ -1,8 +1,9 @@
-//! Mock scan tool: returns sample vulnerabilities for demonstration.
+//! scan_opengrep tool: returns vulnerabilities via available scanners (Opengrep + native + mock).
 
 use async_trait::async_trait;
 use gitai_scanner::{
     GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, Severity, Vulnerability,
+    native::NativeScanner,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -72,7 +73,7 @@ impl Tool for MockScanTool {
 
         ToolInfo::new(
             "scan_opengrep",
-            "Returns vulnerabilities via opengrep (semgrep-rules) or falls back to mock keywords (TODO/FIXME/password/api_key/token/secret/AKIA...).",
+            "Returns vulnerabilities via available scanners (Opengrep if configured, Native/Tree-sitter, Mock keywords).",
             input_schema,
         )
     }
@@ -144,7 +145,8 @@ fn fallback_error(err: ScannerError, path: &str) -> Vulnerability {
         severity: Severity::Low,
         title: "Opengrep unavailable, used mock rules".to_string(),
         description: format!("{}", err),
-        remediation: "Set OPENGREP_BIN and SEMGREP_RULES_PATH to enable real scanning.".to_string(),
+        remediation: "Set OPENGREP_BIN to a Semgrep-compatible opengrep/semgrep binary (supports `--config` + `--json`) and set SEMGREP_RULES_PATH to semgrep-rules. Note: `cargo install opengrep` installs a different grep-like tool and is not compatible."
+            .to_string(),
         location: gitai_scanner::Location { file: path.to_string(), line: 1 },
     }
 }
@@ -239,15 +241,38 @@ fn prepare_inputs(
 
 fn scan_inputs(inputs: Vec<(String, String)>) -> Vec<Vulnerability> {
     let mut findings = Vec::new();
+    let fallback_path = inputs
+        .first()
+        .map(|(p, _)| p.clone())
+        .unwrap_or_else(|| "scan".to_string());
+
+    let (opengrep, opengrep_err) = match OpengrepScanner::from_env() {
+        Ok(s) => (Some(s), None),
+        Err(err) => (None, Some(err)),
+    };
+
+    let native = NativeScanner::new();
+
+    if let Some(err) = opengrep_err {
+        findings.push(fallback_error(err, &fallback_path));
+    }
+
     for (path, code) in inputs {
-        let res =
-            OpengrepScanner::from_env().and_then(|scanner| scanner.scan_snippet(&code, &path));
-        match res {
-            Ok(mut v) => findings.append(&mut v),
-            Err(err) => {
-                let mut res = MockScanner::scan_snippet(&code, Some(&path));
-                res.push(fallback_error(err, &path));
-                findings.append(&mut res);
+        let path_buf = std::path::PathBuf::from(&path);
+
+        // 1. Native Scanner (Tree-sitter) - Always run as it's fast
+        findings.extend(native.scan_file(&path_buf, &code));
+
+        // 2. Mock Scanner (Keywords) - Always run as it catches secrets/TODOs
+        findings.extend(MockScanner::scan_snippet(&code, Some(&path)));
+
+        // 3. Opengrep (External) - Run if available
+        if let Some(scanner) = &opengrep {
+            match scanner.scan_snippet(&code, &path) {
+                Ok(mut v) => findings.append(&mut v),
+                Err(err) => {
+                    findings.push(fallback_error(err, &path));
+                }
             }
         }
     }
@@ -310,7 +335,7 @@ fn format_scan_summary(
     }
 
     let total = findings.len();
-    let engine = if used_fallback { "mock（fallback）" } else { "opengrep" };
+    let engine = if used_fallback { "native+mock（fallback）" } else { "opengrep+native+mock" };
     let file_label = if files.len() == 1 {
         files.first().cloned().unwrap_or_default()
     } else {
@@ -378,6 +403,14 @@ fn format_scan_summary(
     if used_fallback {
         lines.push(String::new());
         lines.push("提示: 当前未启用 opengrep 真实扫描。".to_string());
+        if let Some(reason) = findings
+            .iter()
+            .find(|f| f.id == "SCAN_FALLBACK")
+            .map(|f| f.description.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("原因: {reason}"));
+        }
         lines.push("设置 OPENGREP_BIN 与 SEMGREP_RULES_PATH 可启用真实扫描。".to_string());
     }
 

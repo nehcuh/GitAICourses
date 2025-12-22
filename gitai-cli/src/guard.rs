@@ -703,7 +703,7 @@ fn scan_files(
     let mut used_fallback = scanner.is_none();
     let mut findings = Vec::new();
     let mut readable_files = Vec::new();
-    
+
     let native_scanner = NativeScanner::new();
 
     for rel in files {
@@ -719,7 +719,7 @@ fn scan_files(
             continue;
         }
         readable_files.push(rel.clone());
-        
+
         // Always run Native + Mock
         findings.extend(native_scanner.scan_file(&path, &content));
         findings.extend(MockScanner::scan_snippet(&content, Some(rel)));
@@ -881,6 +881,7 @@ async fn run_architecture(
     let args = json!({
         "target": target,
         "auto": true,
+        "granularity": "symbol",
         "root": root.to_string_lossy(),
         "changed_files": changed_files,
         "include_git_changes": false,

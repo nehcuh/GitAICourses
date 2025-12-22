@@ -25,6 +25,12 @@ thiserror.workspace = true
 # 日志
 tracing.workspace = true
 
+# Parsing
+tree-sitter.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-python.workspace = true
+# Add others if needed
+
 [dependencies.tempfile]
 version = "3.13.0"
 

@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use gitai_core::graph::symbol_graph::SymbolGraphV1;
 use gitai_core::{GuardReport, SourceEdge};
 use gitai_scanner::Vulnerability;
 use serde::Deserialize;
@@ -27,7 +28,7 @@ impl Default for JsonlValidateTool {
 #[derive(Deserialize)]
 struct ValidateRequest {
     path: String,
-    kind: Option<String>, // scan | arch | guard | any
+    kind: Option<String>, // scan | arch | guard | symbol_graph | any
 }
 
 #[async_trait]
@@ -43,7 +44,7 @@ impl Tool for JsonlValidateTool {
                 );
                 props.insert(
                     "kind".into(),
-                    json!({"type":"string","enum":["scan","arch","guard","any"],"description":"Optional schema hint: scan (Vulnerability), arch (SourceEdge[] or SourceEdge), guard (GuardReport), any (just JSON)"}),
+                    json!({"type":"string","enum":["scan","arch","guard","symbol_graph","any"],"description":"Optional schema hint: scan (Vulnerability), arch (SourceEdge[] or SourceEdge), guard (GuardReport), symbol_graph (SymbolGraphV1), any (just JSON)"}),
                 );
                 props
             });
@@ -75,10 +76,10 @@ impl Tool for JsonlValidateTool {
             .trim()
             .to_ascii_lowercase();
         match kind.as_str() {
-            "scan" | "arch" | "guard" | "any" => {}
+            "scan" | "arch" | "guard" | "symbol_graph" | "any" => {}
             _ => {
                 return Err(McpError::InvalidParams(
-                    "kind must be one of: scan | arch | guard | any".to_string(),
+                    "kind must be one of: scan | arch | guard | symbol_graph | any".to_string(),
                 ));
             }
         }
@@ -113,6 +114,7 @@ impl Tool for JsonlValidateTool {
                         }
                     }
                     "guard" => serde_json::from_str::<GuardReport>(trimmed).map(|_| ()),
+                    "symbol_graph" => serde_json::from_str::<SymbolGraphV1>(trimmed).map(|_| ()),
                     _ => serde_json::from_str::<Value>(trimmed).map(|_| ()),
                 };
                 if res.is_ok() {

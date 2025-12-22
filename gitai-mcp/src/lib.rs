@@ -12,6 +12,7 @@
 //! - [`server`]: MCP 服务器实现
 //! - [`tool`]: 工具系统（Tool trait、ToolRegistry）
 
+pub mod config;
 pub mod error;
 pub mod handshake;
 pub mod prompt;

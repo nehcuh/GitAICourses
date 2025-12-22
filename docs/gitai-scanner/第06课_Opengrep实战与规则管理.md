@@ -20,6 +20,10 @@
 2. 设置环境：`OPENGREP_BIN=/path/to/opengrep`，`SEMGREP_RULES_PATH=~/.cache/semgrep-rules`
 3. 调用 MCP `scan_opengrep` 或 Web `/scan/submit`，观察真实扫描结果。
 
+> 注意：这里的 `opengrep` 指 **Semgrep 兼容** 的扫描引擎（支持 `--config` + `--json` 输出 Semgrep JSON）。
+> 如果你本机的 `opengrep --help` 显示的是“代码搜索/grep 工具”（例如需要 `<PATTERN>`、有 `--output-format json` 但没有 `--json`），那不是我们需要的扫描引擎；
+> 请改用正确的 opengrep/semgrep 并通过 `OPENGREP_BIN` 指向它。
+
 ## 从零到一实践步骤
 1) 克隆规则并配置环境变量（如上）。
 2) 启动 MCP：`cargo run -p gitai-cli -- mcp --once`，发起 `scan_opengrep` 请求，确认返回包含真实规则 ID。

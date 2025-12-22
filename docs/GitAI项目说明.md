@@ -141,7 +141,7 @@ sequenceDiagram
 - **任务**:
   1. 下载并集成 `opengrep` 二进制文件。
   2. 实现异步扫描器 `Scanner`。
-  3. 实现 `scan_code` MCP Tool。
+  3. 实现 `scan_opengrep` MCP Tool。
 
 ### Phase 4: 架构分析与图谱 (Graph Analysis) - _对应课程 Sprint 4_
 

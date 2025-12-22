@@ -301,7 +301,7 @@ async fn test_scan_opengrep_fallback_to_mock() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_code",
+        "name": "scan_opengrep",
         "arguments": { "code": "let password = \"123\"; // TODO" }
     });
     let request = Request::new(8, "tools/call").with_params(params);
@@ -359,7 +359,7 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_code",
+        "name": "scan_opengrep",
         "arguments": { "code": "let x = 1;" }
     });
     let request = Request::new(9, "tools/call").with_params(params);
@@ -396,7 +396,7 @@ async fn test_scan_opengrep_reads_file_when_code_empty() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_code",
+        "name": "scan_opengrep",
         "arguments": { "code": "", "path": file_path.to_string_lossy(), "scan_file": true }
     });
     let request = Request::new(20, "tools/call").with_params(params);
@@ -437,7 +437,7 @@ async fn test_scan_opengrep_reads_directory() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_code",
+        "name": "scan_opengrep",
         "arguments": { "code": "", "path": dir.path().to_string_lossy(), "scan_file": true }
     });
     let request = Request::new(21, "tools/call").with_params(params);
@@ -1098,6 +1098,49 @@ async fn test_validate_jsonl_tool() {
 }
 
 #[tokio::test]
+async fn test_validate_jsonl_symbol_graph_tool() {
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(JsonlValidateTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("symbol_graph.jsonl");
+    std::fs::write(
+        &path,
+        r#"{"schema_version":1,"language":"rust","nodes":[{"id":"rust::src/lib.rs::fn::a::1","language":"rust","kind":"function","name":"a","file":"src/lib.rs","span":{"start_line":1,"end_line":1}}]}
+{"schema_version":"oops"}
+"#,
+    )
+    .unwrap();
+
+    let params = json!({
+        "name": "validate_jsonl",
+        "arguments": {
+            "path": path.to_string_lossy(),
+            "kind": "symbol_graph"
+        }
+    });
+    let request = Request::new(31, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    let text = text_at(&call_result, 1).to_string();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json.get("total").and_then(|v| v.as_u64()), Some(2));
+    assert_eq!(json.get("parsed").and_then(|v| v.as_u64()), Some(1));
+    let errors = json.get("errors").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(errors.len(), 1);
+}
+
+#[tokio::test]
 async fn test_validate_jsonl_guard_tool() {
     let mut server = McpServer::with_default_config();
     server
@@ -1196,7 +1239,7 @@ async fn test_scan_opengrep_empty_code_returns_invalid_params() {
     server.handle_initialize(init_params).unwrap();
 
     let params = json!({
-        "name": "scan_code",
+        "name": "scan_opengrep",
         "arguments": { "code": "   " }
     });
     let request = Request::new(32, "tools/call").with_params(params);
@@ -1415,13 +1458,17 @@ async fn test_suggest_fix_auto_gathers_context() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let file_path = root.join("main.rs");
-    
-    std::fs::write(&file_path, r#"
+
+    std::fs::write(
+        &file_path,
+        r#"
         use std::collections::HashMap;
         fn main() {
             let password = "123"; // VULNERABILITY
         }
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
 
     let params = json!({
         "name": "suggest_fix",
@@ -1437,32 +1484,42 @@ async fn test_suggest_fix_auto_gathers_context() {
             "mode": "json"
         }
     });
-    
+
     let request = Request::new(45, "tools/call").with_params(params);
     let response = server.handle_request(request).await.unwrap();
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    
+
     assert_eq!(call_result.content.len(), 1);
-    
+
     let json_text = text_at(&call_result, 0);
     let json: serde_json::Value = serde_json::from_str(json_text).unwrap();
-    
+
     // Check snippets
-    let snippets = json.get("code_snippets").and_then(|v| v.as_object()).unwrap();
+    let snippets = json
+        .get("code_snippets")
+        .and_then(|v| v.as_object())
+        .unwrap();
     let key = file_path.to_string_lossy();
     assert!(snippets.contains_key(key.as_ref()));
     let snippet = snippets.get(key.as_ref()).and_then(|v| v.as_str()).unwrap();
     assert!(snippet.contains("let password = \"123\";"));
-    
+
     // Check dependencies
-    let dependencies = json.get("dependencies").and_then(|v| v.as_object()).unwrap();
+    let dependencies = json
+        .get("dependencies")
+        .and_then(|v| v.as_object())
+        .unwrap();
     assert!(dependencies.contains_key(key.as_ref()));
     let dep_ctx = dependencies.get(key.as_ref()).unwrap();
     let upstream = dep_ctx.get("upstream").and_then(|v| v.as_array()).unwrap();
-    
-    assert!(upstream.iter().any(|v| v.as_str() == Some("std::collections::HashMap")));
+
+    assert!(
+        upstream
+            .iter()
+            .any(|v| v.as_str() == Some("std::collections::HashMap"))
+    );
 }
 
 #[tokio::test]
@@ -1472,7 +1529,7 @@ async fn test_suggest_fix_resolves_downstream() {
     // Since we need full discovery, we must setup a valid git repo or rely on fallback.
     // DiscoveryEngine uses `git status` for "changed" files but for full scan it walks dir.
     // However, find_project_root looks for .git.
-    
+
     let mut server = McpServer::with_default_config();
     server
         .tool_registry_mut()
@@ -1486,24 +1543,36 @@ async fn test_suggest_fix_resolves_downstream() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     // Create .git to satisfy find_project_root
-    Command::new("git").arg("init").current_dir(root).output().unwrap();
+    Command::new("git")
+        .arg("init")
+        .current_dir(root)
+        .output()
+        .unwrap();
 
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
     let lib_rs = src.join("lib.rs");
     let dep_rs = src.join("dep.rs");
-    
+
     // lib.rs depends on dep
-    std::fs::write(&lib_rs, r#"
+    std::fs::write(
+        &lib_rs,
+        r#"
         mod dep;
         pub fn use_dep() { let _ = dep::Foo; }
-    "#).unwrap();
-    
-    std::fs::write(&dep_rs, r#"
+    "#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &dep_rs,
+        r#"
         pub struct Foo;
         // VULNERABILITY HERE
         pub fn dangerous() {}
-    "#).unwrap();
+    "#,
+    )
+    .unwrap();
 
     // We must ensure the test runs in `root` so `find_project_root` finds it?
     // suggest_fix calls `std::env::current_dir` inside `find_project_root`.
@@ -1513,15 +1582,15 @@ async fn test_suggest_fix_resolves_downstream() {
     // If we run this test, CWD is the package root. It won't find the temp dir's .git.
     // It will scan the ACTUAL project (GitAICourses).
     // This is problematic for the test.
-    
-    // Fix: We should probably allow passing `root` in arguments for testing/override purposes, 
+
+    // Fix: We should probably allow passing `root` in arguments for testing/override purposes,
     // just like `architecture` tool does.
     // But `suggest_fix` spec didn't have `root`.
     // For now, let's skip the actual "full scan" test if we can't control root, OR
     // we modify `suggest_fix` to accept an optional `root` param (hidden or explicit).
     // The `architecture` tool has `root` param.
     // Let's add `root` to `SuggestRequest` for testing support.
-    
+
     let params = json!({
         "name": "suggest_fix",
         "arguments": {
@@ -1538,25 +1607,31 @@ async fn test_suggest_fix_resolves_downstream() {
             "root": root.to_string_lossy()
         }
     });
-    
+
     let request = Request::new(46, "tools/call").with_params(params);
     let response = server.handle_request(request).await.unwrap();
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    
+
     let json_text = text_at(&call_result, 0);
     let json: serde_json::Value = serde_json::from_str(json_text).unwrap();
-    
-    let dependencies = json.get("dependencies").and_then(|v| v.as_object()).unwrap();
+
+    let dependencies = json
+        .get("dependencies")
+        .and_then(|v| v.as_object())
+        .unwrap();
     // dep_rs key might be absolute path or relative?
     // suggest_fix uses `file_path` from vulnerability as key.
     let key = dep_rs.to_string_lossy();
     assert!(dependencies.contains_key(key.as_ref()));
     let dep_ctx = dependencies.get(key.as_ref()).unwrap();
-    
-    let downstream = dep_ctx.get("downstream").and_then(|v| v.as_array()).unwrap();
-    
+
+    let downstream = dep_ctx
+        .get("downstream")
+        .and_then(|v| v.as_array())
+        .unwrap();
+
     // We expect "src/lib.rs" (relative path discovered by engine)
     // NOTE: ImpactAnalyzer returns nodes as discovered by DiscoveryEngine.
     // DiscoveryEngine returns relative paths like "src/lib.rs".

@@ -4,9 +4,12 @@ use petgraph::visit::{Dfs, Reversed};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod ast_parser;
 pub mod discovery;
 pub mod parser;
-pub mod ast_parser;
+pub mod queries;
+pub mod rust_semantic;
+pub mod symbol_graph;
 
 pub type NodeId = String;
 

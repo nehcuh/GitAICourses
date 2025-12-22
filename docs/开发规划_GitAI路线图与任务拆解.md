@@ -170,8 +170,9 @@
 | GITAI-009 | P2 | Deferred | MCP | DevOps 需求对齐能力暴露（后续再做） | Deferred | GITAI-008 | 暂不阻塞 GitHub 主线 |
 | GITAI-010 | P2 | Deferred | CLI | guard 报告关联 Story ID（非 GitHub） | Deferred | GITAI-009 | 暂不阻塞 GitHub 主线 |
 | GITAI-011 | P1 | M0/M1 | MCP | 补齐 `resources/*`、`prompts/*`（最小实现） | Done | 方案选择 | 与 PRD 对齐，便于上下文注入 |
-| GITAI-012 | P2 | M4 | Arch | tree-sitter 语义图谱 v1：选定 1 门语言先打通 | TODO | GITAI-003 | 输出符号级节点/边 + impact |
-| GITAI-013 | P2 | M4 | Arch | 增量更新 v1（只更新变更文件） | TODO | GITAI-012 | 大仓库性能可控 |
+| GITAI-012 | P2 | M4 | Arch | tree-sitter 语义图谱 v1：选定 1 门语言先打通 | Done | GITAI-003 | Rust：输出符号级节点/边 + impact（`granularity=symbol`） |
+| GITAI-013 | P2 | M4 | Arch | 增量更新 v1（只更新变更文件） | Done | GITAI-012 | Rust：符号图谱缓存（`.cache/gitai/rust_symbol_graph_v1.json`），复用未变更文件的解析结果 |
+| GITAI-015 | P2 | M4 | Arch | SymbolGraph schema v1（版本化契约） | Done | GITAI-013 | MCP 输出 `symbol_graph`（`SymbolGraphV1`）+ `validate_jsonl(kind=symbol_graph)` |
 | GITAI-014 | P2 | M5 | Web | 架构/扫描/决策统一事件模型并实时高亮 | TODO | GITAI-005 | UI 能看到“改了哪、影响谁、风险如何” |
 
 ## 4. 风险与依赖（提前写清，避免中途踩坑）

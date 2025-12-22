@@ -1,14 +1,19 @@
 use async_trait::async_trait;
+use gitai_core::graph::ast_parser::AstParser;
+use gitai_core::graph::discovery::{
+    AutoDiscoveryGuardrails, DiscoveryEngine, DiscoverySummary, FileDeps, discover_git_changes,
+};
+use gitai_core::graph::parser::BasicRegexParser;
+use gitai_core::graph::rust_semantic::discover_rust_symbol_graph;
+use gitai_core::graph::symbol_graph::SymbolGraphV1;
 use gitai_core::{ImpactResult, SourceEdge, SourceGraph, build_analyzer};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Component;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::{
     error::{McpError, Result},
@@ -16,25 +21,9 @@ use crate::{
 };
 
 const DEFAULT_AUTO_DISCOVERY_LIMIT: usize = 400;
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    ".venv",
-    "venv",
-    ".direnv",
-    "node_modules",
-    "dist",
-    "build",
-    ".mypy_cache",
-    ".pytest_cache",
-    "__pycache__",
-];
 const TOP_DIR_LIMIT: usize = 8;
 const MAX_LIST_ITEMS: usize = 12;
 const MAX_SUMMARY_TARGETS: usize = 20;
-const DEFAULT_GIT_STATUS_TIMEOUT_MS: u64 = 3_000;
-const GIT_STATUS_TIMEOUT_ENV: &str = "GITAI_GIT_STATUS_TIMEOUT_MS";
-const COMMAND_POLL_INTERVAL_MS: u64 = 10;
 const DEFAULT_AUTO_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_AUTO_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_AUTO_MAX_PARSE_MS: u64 = 5_000;
@@ -102,11 +91,17 @@ fn validate_changed_files(changed_files: &[String]) -> std::result::Result<(), M
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
-struct AutoDiscoveryGuardrails {
-    max_file_bytes: u64,
-    max_total_bytes: u64,
-    max_parse: Duration,
+fn normalize_granularity(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+fn ensure_granularity(field: &str, value: &str) -> std::result::Result<(), McpError> {
+    match value {
+        "file" | "symbol" => Ok(()),
+        _ => Err(McpError::InvalidParams(format!(
+            "{field} must be one of: file, symbol (got {value})"
+        ))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -121,6 +116,7 @@ struct ImpactRequest {
     edges: Option<Vec<Edge>>,
     files: Option<Vec<FileDeps>>,
     auto: Option<bool>,
+    granularity: Option<String>,
     root: Option<String>,
     changed_files: Option<Vec<String>>,
     include_git_changes: Option<bool>,
@@ -135,61 +131,13 @@ struct GraphRequest {
     edges: Option<Vec<Edge>>,
     files: Option<Vec<FileDeps>>,
     auto: Option<bool>,
+    granularity: Option<String>,
     root: Option<String>,
     include_git_changes: Option<bool>,
     auto_limit: Option<usize>,
     auto_max_file_bytes: Option<u64>,
     auto_max_total_bytes: Option<u64>,
     auto_max_parse_ms: Option<u64>,
-}
-
-#[derive(Deserialize, Serialize, Clone)]
-struct FileDeps {
-    file: String,
-    deps: Vec<String>,
-}
-
-#[derive(Serialize, Clone, Default)]
-struct DirCount {
-    name: String,
-    count: usize,
-}
-
-#[derive(Serialize, Clone, Default)]
-struct LangCount {
-    language: String,
-    count: usize,
-}
-
-#[derive(Serialize, Clone, Default)]
-struct DiscoverySummary {
-    total_files: usize,
-    truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    truncated_reason: Option<String>,
-    limit: usize,
-    max_file_bytes: u64,
-    max_total_bytes: u64,
-    max_parse_ms: u64,
-    parsed_files: usize,
-    skipped_large_files: usize,
-    total_bytes: u64,
-    elapsed_ms: u64,
-    ignored_dirs: Vec<String>,
-    languages: Vec<LangCount>,
-    top_directories: Vec<DirCount>,
-}
-
-#[derive(Clone)]
-struct DiscoveryResult {
-    files: Vec<FileDeps>,
-    summary: DiscoverySummary,
-}
-
-impl DiscoveryResult {
-    fn empty_with_summary(summary: DiscoverySummary) -> Self {
-        Self { files: Vec::new(), summary }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +230,15 @@ impl Tool for ArchitectureTool {
                     }),
                 );
                 props.insert(
+                    "granularity".into(),
+                    json!({
+                        "type": "string",
+                        "enum": ["file", "symbol"],
+                        "description": "Graph granularity: file (import deps) or symbol (Rust call graph).",
+                        "default": "file"
+                    }),
+                );
+                props.insert(
                     "auto_limit".into(),
                     json!({
                         "type": "integer",
@@ -351,6 +308,10 @@ impl Tool for ArchitectureTool {
             serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
         req.target = req.target.trim().to_string();
         ensure_non_empty("target", &req.target)?;
+        if let Some(granularity) = req.granularity.as_mut() {
+            *granularity = normalize_granularity(granularity);
+            ensure_granularity("granularity", granularity)?;
+        }
         if let Some(root) = req.root.as_mut() {
             *root = root.trim().to_string();
             ensure_non_empty("root", root)?;
@@ -398,10 +359,17 @@ impl Tool for ArchitectureTool {
                 ensure_max_ge_min("auto_max_total_bytes", max_total, max_file)?;
             }
         }
+        if req.granularity.as_deref() == Some("symbol") && !req.auto.unwrap_or(false) {
+            return Err(McpError::InvalidParams(
+                "granularity=symbol requires auto=true".to_string(),
+            ));
+        }
         let include_git_default = self.include_git_changes_default;
 
         let (summary, payload) = tokio::task::spawn_blocking(move || {
             let mut req = req;
+            let granularity = req.granularity.take().unwrap_or_else(|| "file".to_string());
+
             let mut graph = SourceGraph::new();
             if let Some(edges) = req.edges.take() {
                 for edge in edges {
@@ -418,6 +386,8 @@ impl Tool for ArchitectureTool {
 
             let mut auto_files = Vec::new();
             let mut auto_summary = None;
+            let mut auto_warnings: Vec<String> = Vec::new();
+            let mut symbol_graph: Option<SymbolGraphV1> = None;
             if req.auto.unwrap_or(false) {
                 let root = req.root.as_deref().unwrap_or(".");
                 let limit = req.auto_limit.unwrap_or(DEFAULT_AUTO_DISCOVERY_LIMIT);
@@ -429,24 +399,47 @@ impl Tool for ArchitectureTool {
                     .unwrap_or(DEFAULT_AUTO_MAX_FILE_BYTES)
                     .min(max_total_bytes);
                 let max_parse_ms = req.auto_max_parse_ms.unwrap_or(DEFAULT_AUTO_MAX_PARSE_MS);
+
                 let guardrails = AutoDiscoveryGuardrails {
                     max_file_bytes,
                     max_total_bytes,
                     max_parse: Duration::from_millis(max_parse_ms),
                 };
-                let discovery = discover_dependencies(root, limit, guardrails);
-                auto_files = discovery.files;
-                auto_summary = Some(discovery.summary);
-                for f in &auto_files {
-                    for dep in &f.deps {
-                        graph.add_edge(&f.file, dep);
+
+                if granularity == "symbol" {
+                    let had_manual_inputs = !graph.edges.is_empty();
+                    let discovered = discover_rust_symbol_graph(Path::new(root), limit, guardrails);
+                    auto_summary = Some(discovered.summary);
+                    auto_warnings = discovered.warnings;
+                    if had_manual_inputs {
+                        auto_warnings.push(
+                            "granularity=symbol ignores edges/files input; using Rust symbol graph only"
+                                .to_string(),
+                        );
+                        graph.edges.clear();
+                    }
+                    symbol_graph = Some(SymbolGraphV1::from_rust_nodes(discovered.graph.nodes));
+                    for e in discovered.graph.edges {
+                        graph.add_edge(e.from, e.to);
+                    }
+                } else {
+                    let mut engine = DiscoveryEngine::new(limit, guardrails);
+                    engine.register_parser(Arc::new(BasicRegexParser::new()));
+                    // Use AstParser for supported languages (rs, py) for higher precision
+                    engine.register_parser(Arc::new(AstParser::new()));
+
+                    let discovery = engine.discover(root);
+                    auto_files = discovery.files;
+                    auto_summary = Some(discovery.summary);
+                    for f in &auto_files {
+                        for dep in &f.deps {
+                            graph.add_edge(&f.file, dep);
+                        }
                     }
                 }
             }
 
             let analyzer = build_analyzer(&graph);
-
-            let mut impacts = Vec::new();
 
             let mut targets: Vec<String> = req.changed_files.clone().unwrap_or_default();
             let include_git = req.include_git_changes.unwrap_or(include_git_default);
@@ -458,27 +451,102 @@ impl Tool for ArchitectureTool {
             targets.push(req.target.clone());
 
             let mut seen = HashSet::new();
-            for tgt in targets.into_iter().filter(|t| seen.insert(t.clone())) {
-                let impact: ImpactResult = analyzer.impact(&tgt).unwrap_or(ImpactResult {
-                    target: tgt.clone(),
-                    downstream: Vec::new(),
-                    upstream: Vec::new(),
-                });
-                impacts.push(impact);
+            let mut impacts_file = Vec::new();
+            let mut impacts_symbol: Option<Vec<SymbolImpact>> = None;
+
+            if granularity == "symbol"
+                && let Some(symbol_graph) = symbol_graph.as_ref()
+            {
+                let mut id_to_file: HashMap<String, String> = HashMap::new();
+                let mut file_to_symbols: HashMap<String, Vec<String>> = HashMap::new();
+                for n in &symbol_graph.nodes {
+                    id_to_file.insert(n.id.clone(), n.file.clone());
+                    file_to_symbols
+                        .entry(n.file.clone())
+                        .or_default()
+                        .push(n.id.clone());
+                }
+
+                let mut sym_impacts = Vec::new();
+                for tgt in targets.into_iter().filter(|t| seen.insert(t.clone())) {
+                    let changed_symbols = if tgt.starts_with("rust::") {
+                        if id_to_file.contains_key(&tgt) { vec![tgt.clone()] } else { Vec::new() }
+                    } else {
+                        file_to_symbols.get(&tgt).cloned().unwrap_or_default()
+                    };
+
+                    let mut upstream_syms = HashSet::<String>::new();
+                    let mut downstream_syms = HashSet::<String>::new();
+                    for sym in &changed_symbols {
+                        if let Some(impact) = analyzer.impact(sym) {
+                            upstream_syms.extend(impact.upstream);
+                            downstream_syms.extend(impact.downstream);
+                        }
+                    }
+
+                    let upstream_symbols = sorted_strings(upstream_syms);
+                    let downstream_symbols = sorted_strings(downstream_syms);
+                    let upstream_files = map_symbol_files(&upstream_symbols, &id_to_file);
+                    let downstream_files = map_symbol_files(&downstream_symbols, &id_to_file);
+
+                    impacts_file.push(ImpactResult {
+                        target: tgt.clone(),
+                        upstream: upstream_files.clone(),
+                        downstream: downstream_files.clone(),
+                    });
+
+                    sym_impacts.push(SymbolImpact {
+                        target: tgt,
+                        changed_symbols,
+                        upstream_symbols,
+                        downstream_symbols,
+                        upstream: upstream_files,
+                        downstream: downstream_files,
+                    });
+                }
+                impacts_symbol = Some(sym_impacts);
+            } else {
+                for tgt in targets.into_iter().filter(|t| seen.insert(t.clone())) {
+                    let impact: ImpactResult = analyzer.impact(&tgt).unwrap_or(ImpactResult {
+                        target: tgt.clone(),
+                        downstream: Vec::new(),
+                        upstream: Vec::new(),
+                    });
+                    impacts_file.push(impact);
+                }
             }
 
-            let summary = format_architecture_summary(
-                &req,
-                used_git_changes,
-                &impacts,
-                auto_summary.as_ref(),
-            );
+            let summary = if let Some(sym) = impacts_symbol.as_ref() {
+                format_symbol_architecture_summary(
+                    &req,
+                    used_git_changes,
+                    sym,
+                    auto_summary.as_ref(),
+                    &auto_warnings,
+                )
+            } else {
+                format_architecture_summary(
+                    &req,
+                    used_git_changes,
+                    &impacts_file,
+                    auto_summary.as_ref(),
+                )
+            };
+
+            let impacts_value = if let Some(sym) = impacts_symbol.as_ref() {
+                serde_json::to_value(sym).unwrap_or_else(|_| json!([]))
+            } else {
+                serde_json::to_value(&impacts_file).unwrap_or_else(|_| json!([]))
+            };
 
             let payload = json!({
                 "target": req.target,
-                "impacts": impacts,
+                "granularity": granularity,
+                "impacts": impacts_value,
                 "auto_files": auto_files,
                 "auto_summary": auto_summary,
+                "symbol_graph": symbol_graph,
+                "auto_warnings": auto_warnings,
                 "summary": summary
             });
 
@@ -533,6 +601,15 @@ impl Tool for ArchitectureGraphTool {
         props.insert(
             "auto".into(),
             json!({"type":"boolean","description":"Auto-discover deps from project (heuristic)"}),
+        );
+        props.insert(
+            "granularity".into(),
+            json!({
+                "type": "string",
+                "enum": ["file", "symbol"],
+                "description": "Graph granularity: file (import deps) or symbol (Rust call graph).",
+                "default": "file"
+            }),
         );
         props.insert(
             "auto_limit".into(),
@@ -590,6 +667,10 @@ impl Tool for ArchitectureGraphTool {
         let args = arguments.unwrap_or_else(|| json!({}));
         let mut req: GraphRequest =
             serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+        if let Some(granularity) = req.granularity.as_mut() {
+            *granularity = normalize_granularity(granularity);
+            ensure_granularity("granularity", granularity)?;
+        }
         if let Some(root) = req.root.as_mut() {
             *root = root.trim().to_string();
             ensure_non_empty("root", root)?;
@@ -631,16 +712,24 @@ impl Tool for ArchitectureGraphTool {
                 ensure_max_ge_min("auto_max_total_bytes", max_total, max_file)?;
             }
         }
+        if req.granularity.as_deref() == Some("symbol") && !req.auto.unwrap_or(false) {
+            return Err(McpError::InvalidParams(
+                "granularity=symbol requires auto=true".to_string(),
+            ));
+        }
         let include_git_default = self.include_git_changes_default;
 
         let (summary, payload) = tokio::task::spawn_blocking(move || {
+            let mut req = req;
+            let granularity = req.granularity.take().unwrap_or_else(|| "file".to_string());
+
             let mut graph = SourceGraph::new();
-            if let Some(edges) = req.edges {
+            if let Some(edges) = req.edges.take() {
                 for edge in edges {
                     graph.add_edge(edge.from, edge.to);
                 }
             }
-            if let Some(files) = req.files {
+            if let Some(files) = req.files.take() {
                 for f in files {
                     for dep in f.deps {
                         graph.add_edge(&f.file, dep);
@@ -649,6 +738,8 @@ impl Tool for ArchitectureGraphTool {
             }
             let mut auto_files = Vec::new();
             let mut auto_summary = None;
+            let mut auto_warnings: Vec<String> = Vec::new();
+            let mut symbol_graph: Option<SymbolGraphV1> = None;
             if req.auto.unwrap_or(false) {
                 let root = req.root.as_deref().unwrap_or(".");
                 let limit = req.auto_limit.unwrap_or(DEFAULT_AUTO_DISCOVERY_LIMIT);
@@ -660,41 +751,90 @@ impl Tool for ArchitectureGraphTool {
                     .unwrap_or(DEFAULT_AUTO_MAX_FILE_BYTES)
                     .min(max_total_bytes);
                 let max_parse_ms = req.auto_max_parse_ms.unwrap_or(DEFAULT_AUTO_MAX_PARSE_MS);
+
                 let guardrails = AutoDiscoveryGuardrails {
                     max_file_bytes,
                     max_total_bytes,
                     max_parse: Duration::from_millis(max_parse_ms),
                 };
-                let discovery = discover_dependencies(root, limit, guardrails);
-                auto_summary = Some(discovery.summary);
-                auto_files = discovery.files;
-                for f in &auto_files {
-                    for dep in &f.deps {
-                        graph.add_edge(&f.file, dep);
+
+                if granularity == "symbol" {
+                    let discovered = discover_rust_symbol_graph(Path::new(root), limit, guardrails);
+                    auto_summary = Some(discovered.summary);
+                    auto_warnings = discovered.warnings;
+                    if !graph.edges.is_empty() || !auto_files.is_empty() {
+                        auto_warnings.push(
+                            "granularity=symbol ignores edges/files input; using Rust symbol graph only"
+                                .to_string(),
+                        );
                     }
-                }
-                if req.include_git_changes.unwrap_or(include_git_default) {
-                    for ch in discover_git_changes(root) {
-                        graph.add_edge("git-changed", ch);
+                    symbol_graph = Some(SymbolGraphV1::from_rust(
+                        discovered.graph.nodes,
+                        discovered.graph.edges,
+                    ));
+                } else {
+                    let mut engine = DiscoveryEngine::new(limit, guardrails);
+                    engine.register_parser(Arc::new(BasicRegexParser::new()));
+                    engine.register_parser(Arc::new(AstParser::new()));
+
+                    let discovery = engine.discover(root);
+                    auto_summary = Some(discovery.summary);
+                    auto_files = discovery.files;
+                    for f in &auto_files {
+                        for dep in &f.deps {
+                            graph.add_edge(&f.file, dep);
+                        }
+                    }
+                    if req.include_git_changes.unwrap_or(include_git_default) {
+                        for ch in discover_git_changes(root) {
+                            graph.add_edge("git-changed", ch);
+                        }
                     }
                 }
             }
 
             let mut nodes: HashSet<String> = HashSet::new();
-            for edge in &graph.edges {
-                nodes.insert(edge.from.clone());
-                nodes.insert(edge.to.clone());
+            if let Some(symbol_graph) = symbol_graph.as_ref() {
+                for node in &symbol_graph.nodes {
+                    nodes.insert(node.id.clone());
+                }
+            } else {
+                for edge in &graph.edges {
+                    nodes.insert(edge.from.clone());
+                    nodes.insert(edge.to.clone());
+                }
             }
 
-            let payload = json!({
-                "nodes": nodes.into_iter().collect::<Vec<_>>(),
-                "edges": graph.edges,
-                "auto_files": auto_files,
-                "auto_summary": auto_summary
-            });
+            let payload = if let Some(symbol_graph) = symbol_graph.as_ref() {
+                json!({
+                    "granularity": granularity,
+                    "symbol_graph": symbol_graph,
+                    "auto_files": auto_files,
+                    "auto_summary": auto_summary,
+                    "auto_warnings": auto_warnings
+                })
+            } else {
+                json!({
+                    "nodes": nodes.into_iter().collect::<Vec<_>>(),
+                    "edges": graph.edges,
+                    "granularity": granularity,
+                    "auto_files": auto_files,
+                    "auto_summary": auto_summary,
+                    "auto_warnings": auto_warnings
+                })
+            };
 
             if let Ok(url) = std::env::var("ARCH_WEBHOOK_URL") {
-                spawn_arch_webhook(url, graph.edges.clone());
+                let edges = if let Some(symbol_graph) = symbol_graph.as_ref() {
+                    symbol_graph
+                        .edges
+                        .iter()
+                        .map(|e| SourceEdge { from: e.from.clone(), to: e.to.clone() })
+                        .collect::<Vec<_>>()
+                } else {
+                    graph.edges.clone()
+                };
+                spawn_arch_webhook(url, edges);
             }
 
             let summary = format_graph_summary(&payload);
@@ -712,687 +852,6 @@ impl Tool for ArchitectureGraphTool {
     }
 }
 
-fn discover_dependencies(
-    root: &str,
-    limit: usize,
-    guardrails: AutoDiscoveryGuardrails,
-) -> DiscoveryResult {
-    let root_path = PathBuf::from(root);
-    let mut files = Vec::new();
-    let mut stats = DiscoveryStats::new(limit, guardrails);
-    collect_source_files(&root_path, &mut files, &root_path, &mut stats);
-
-    if stats.truncated {
-        return DiscoveryResult::empty_with_summary(stats.into_summary());
-    }
-
-    let mut file_dep_map = Vec::new();
-    let mut path_lookup = HashSet::new();
-    for f in &files {
-        path_lookup.insert(f.clone());
-    }
-
-    for file in files {
-        if stats.should_abort() {
-            break;
-        }
-        let abs = root_path.join(&file);
-        let meta = match fs::metadata(&abs) {
-            Ok(meta) => meta,
-            Err(_) => continue,
-        };
-        let size = meta.len();
-
-        if size > stats.guardrails.max_file_bytes {
-            stats.skipped_large_files += 1;
-            continue;
-        }
-
-        if stats.total_bytes.saturating_add(size) > stats.guardrails.max_total_bytes {
-            stats.mark_truncated("max_total_bytes");
-            break;
-        }
-
-        let content = match fs::read_to_string(&abs) {
-            Ok(content) => content,
-            Err(_) => continue,
-        };
-        stats.total_bytes = stats.total_bytes.saturating_add(size);
-        stats.parsed_files += 1;
-
-        let deps = if file.ends_with(".rs") {
-            parse_rust_dependencies(&content, &root_path, &path_lookup)
-        } else if file.ends_with(".py") {
-            parse_python_dependencies(&content, &file, &root_path, &path_lookup)
-        } else if file.ends_with(".java") {
-            parse_java_dependencies(&content, &root_path, &path_lookup)
-        } else {
-            parse_js_ts_dependencies(&content, &file, &root_path, &path_lookup)
-        };
-        file_dep_map.push(FileDeps { file: file.clone(), deps });
-    }
-
-    let summary = stats.into_summary();
-    if summary.truncated {
-        return DiscoveryResult::empty_with_summary(summary);
-    }
-
-    DiscoveryResult { files: file_dep_map, summary }
-}
-
-fn collect_source_files(
-    root: &Path,
-    out: &mut Vec<String>,
-    base: &Path,
-    stats: &mut DiscoveryStats,
-) {
-    if stats.should_abort() {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if stats.should_abort() {
-                return;
-            }
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
-                if should_ignore_dir(&path) {
-                    continue;
-                }
-                collect_source_files(&path, out, base, stats);
-                if stats.truncated {
-                    return;
-                }
-            } else if file_type.is_file()
-                && is_source_file(&path)
-                && let Ok(rel) = path.strip_prefix(base)
-            {
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                stats.record_file(&rel_str);
-                if stats.truncated {
-                    return;
-                }
-                out.push(rel_str);
-            }
-        }
-    }
-}
-
-fn is_source_file(path: &Path) -> bool {
-    path.extension()
-        .map(|e| {
-            e == "rs"
-                || e == "ts"
-                || e == "tsx"
-                || e == "js"
-                || e == "jsx"
-                || e == "py"
-                || e == "java"
-        })
-        .unwrap_or(false)
-}
-
-fn should_ignore_dir(path: &Path) -> bool {
-    if !path.is_dir() {
-        return false;
-    }
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .map(|name| IGNORED_DIRS.contains(&name))
-        .unwrap_or(false)
-}
-
-fn language_from_ext(path: &str) -> Option<&'static str> {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| match ext.to_str()? {
-            "rs" => Some("Rust"),
-            "ts" | "tsx" => Some("TypeScript"),
-            "js" | "jsx" => Some("JavaScript"),
-            "py" => Some("Python"),
-            "java" => Some("Java"),
-            _ => None,
-        })
-}
-
-fn first_dir_component(path: &str) -> Option<String> {
-    let first = path.split('/').next().unwrap_or("");
-    if first.is_empty() { Some("(root)".to_string()) } else { Some(first.to_string()) }
-}
-
-struct DiscoveryStats {
-    total_files: usize,
-    limit: usize,
-    truncated: bool,
-    truncated_reason: Option<String>,
-    ignored_dirs: Vec<String>,
-    language_counts: HashMap<String, usize>,
-    dir_counts: HashMap<String, usize>,
-    guardrails: AutoDiscoveryGuardrails,
-    started_at: Instant,
-    total_bytes: u64,
-    parsed_files: usize,
-    skipped_large_files: usize,
-}
-
-impl DiscoveryStats {
-    fn new(limit: usize, guardrails: AutoDiscoveryGuardrails) -> Self {
-        Self {
-            total_files: 0,
-            limit,
-            truncated: false,
-            truncated_reason: None,
-            ignored_dirs: IGNORED_DIRS.iter().map(|s| s.to_string()).collect(),
-            language_counts: HashMap::new(),
-            dir_counts: HashMap::new(),
-            guardrails,
-            started_at: Instant::now(),
-            total_bytes: 0,
-            parsed_files: 0,
-            skipped_large_files: 0,
-        }
-    }
-
-    fn mark_truncated(&mut self, reason: &str) {
-        self.truncated = true;
-        if self.truncated_reason.is_none() {
-            self.truncated_reason = Some(reason.to_string());
-        }
-    }
-
-    fn should_abort(&mut self) -> bool {
-        if self.truncated {
-            return true;
-        }
-        if self.started_at.elapsed() >= self.guardrails.max_parse {
-            self.mark_truncated("time_budget");
-            return true;
-        }
-        false
-    }
-
-    fn record_file(&mut self, rel: &str) {
-        if self.should_abort() {
-            return;
-        }
-        self.total_files += 1;
-        if let Some(lang) = language_from_ext(rel) {
-            *self.language_counts.entry(lang.to_string()).or_default() += 1;
-        }
-        if let Some(dir) = first_dir_component(rel) {
-            *self.dir_counts.entry(dir).or_default() += 1;
-        }
-        if self.total_files >= self.limit {
-            self.mark_truncated("auto_limit");
-        }
-    }
-
-    fn into_summary(self) -> DiscoverySummary {
-        let mut languages: Vec<LangCount> = self
-            .language_counts
-            .into_iter()
-            .map(|(language, count)| LangCount { language, count })
-            .collect();
-        languages.sort_by(|a, b| {
-            b.count
-                .cmp(&a.count)
-                .then_with(|| a.language.cmp(&b.language))
-        });
-
-        let mut top_directories: Vec<DirCount> = self
-            .dir_counts
-            .into_iter()
-            .map(|(name, count)| DirCount { name, count })
-            .collect();
-        top_directories.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        top_directories.truncate(TOP_DIR_LIMIT);
-
-        DiscoverySummary {
-            total_files: self.total_files,
-            truncated: self.truncated,
-            truncated_reason: self.truncated_reason,
-            limit: self.limit,
-            max_file_bytes: self.guardrails.max_file_bytes,
-            max_total_bytes: self.guardrails.max_total_bytes,
-            max_parse_ms: self.guardrails.max_parse.as_millis() as u64,
-            parsed_files: self.parsed_files,
-            skipped_large_files: self.skipped_large_files,
-            total_bytes: self.total_bytes,
-            elapsed_ms: self.started_at.elapsed().as_millis() as u64,
-            ignored_dirs: self.ignored_dirs,
-            languages,
-            top_directories,
-        }
-    }
-}
-
-fn parse_rust_dependencies(content: &str, root: &Path, known: &HashSet<String>) -> Vec<String> {
-    let mut deps = HashSet::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("use crate::") {
-            if let Some(path) = extract_path(trimmed.trim_start_matches("use crate::")) {
-                if let Some(resolved) = resolve_to_file(&path, root, known) {
-                    deps.insert(resolved);
-                } else {
-                    deps.insert(format!("crate::{}", path));
-                }
-            }
-        } else if trimmed.starts_with("mod ") {
-            let rest = trimmed
-                .trim_start_matches("mod ")
-                .trim_end_matches(';')
-                .trim();
-            if !rest.is_empty() {
-                if let Some(resolved) = resolve_to_file(rest, root, known) {
-                    deps.insert(resolved);
-                } else {
-                    deps.insert(rest.to_string());
-                }
-            }
-        }
-    }
-    deps.into_iter().collect()
-}
-
-fn extract_path(raw: &str) -> Option<String> {
-    let token = raw
-        .split([' ', ';', '{', ',', '('])
-        .find(|s| !s.is_empty())?;
-    let mut parts: Vec<&str> = token.split("::").collect();
-    while let Some(last) = parts.last() {
-        if last
-            .chars()
-            .next()
-            .map(|c| c.is_uppercase())
-            .unwrap_or(false)
-            && parts.len() > 1
-        {
-            parts.pop();
-        } else {
-            break;
-        }
-    }
-    if parts.is_empty() { None } else { Some(parts.join("::")) }
-}
-
-fn resolve_to_file(mod_path: &str, root: &Path, known: &HashSet<String>) -> Option<String> {
-    let mut parts: Vec<&str> = mod_path.split("::").collect();
-    while !parts.is_empty() {
-        let candidate = root.join("src").join(parts.join("/")).with_extension("rs");
-        if candidate.exists()
-            && let Ok(rel) = candidate.strip_prefix(root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known.contains(&rel_str) {
-                return Some(rel_str);
-            }
-        }
-        parts.pop();
-    }
-    None
-}
-
-fn parse_js_ts_dependencies(
-    content: &str,
-    file: &str,
-    root: &Path,
-    known: &HashSet<String>,
-) -> Vec<String> {
-    let mut deps = HashSet::new();
-    let parent = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if !(trimmed.starts_with("import") || trimmed.contains("require(")) {
-            continue;
-        }
-        if let Some(path) = extract_string_literal(trimmed)
-            && (path.starts_with("./") || path.starts_with("../"))
-            && let Some(resolved) = resolve_relative_js(&path, parent, root, known)
-        {
-            deps.insert(resolved);
-        }
-    }
-    deps.into_iter().collect()
-}
-
-fn parse_python_dependencies(
-    content: &str,
-    file: &str,
-    root: &Path,
-    known: &HashSet<String>,
-) -> Vec<String> {
-    let mut deps = HashSet::new();
-    let parent = Path::new(file).parent().unwrap_or_else(|| Path::new(""));
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("import ") {
-            let module = trimmed
-                .trim_start_matches("import ")
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if let Some(resolved) = resolve_py_module(module, None, parent, root, known) {
-                deps.insert(resolved);
-            }
-        } else if trimmed.starts_with("from ") {
-            if let Some((module, import_part)) =
-                trimmed.trim_start_matches("from ").split_once(" import ")
-            {
-                for name in import_part
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                {
-                    let name = name.split_whitespace().next().unwrap_or("");
-                    if let Some(resolved) =
-                        resolve_py_module(module, Some(name), parent, root, known)
-                    {
-                        deps.insert(resolved);
-                    }
-                }
-            } else {
-                let rest = trimmed
-                    .trim_start_matches("from ")
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
-                if let Some(resolved) = resolve_py_module(rest, None, parent, root, known) {
-                    deps.insert(resolved);
-                }
-            }
-        }
-    }
-    deps.into_iter().collect()
-}
-
-fn resolve_py_module(
-    module: &str,
-    import_name: Option<&str>,
-    parent: &Path,
-    root: &Path,
-    known: &HashSet<String>,
-) -> Option<String> {
-    if module.is_empty() {
-        return None;
-    }
-
-    let mut bases: Vec<PathBuf> = Vec::new();
-
-    if module.starts_with('.') {
-        let mut p = parent.to_path_buf();
-        let mut dots: i32 = 0;
-        for ch in module.chars() {
-            if ch == '.' {
-                dots += 1;
-            } else {
-                break;
-            }
-        }
-        for _ in 0..dots.saturating_sub(1) {
-            p.pop();
-        }
-        let rest = module.trim_start_matches('.');
-        if !rest.is_empty() {
-            for part in rest.split('.') {
-                p.push(part);
-            }
-        }
-        bases.push(p);
-    } else {
-        for base in ["src", "src/main/python"] {
-            let mut p = PathBuf::from(base);
-            p_push_component(&mut p, module);
-            bases.push(p);
-        }
-    };
-
-    let mut candidates = Vec::new();
-    for base in bases {
-        let mut base_with_name = base.clone();
-        if let Some(name) = import_name {
-            let name = name.trim();
-            if !name.is_empty() {
-                p_push_component(&mut base_with_name, name);
-            }
-        }
-        candidates.push(base_with_name.with_extension("py"));
-        if base_with_name.extension().is_none() {
-            candidates.push(base_with_name.join("__init__.py"));
-        }
-        // fallback: module path itself (useful for `from .helpers import func` where func is symbol)
-        candidates.push(base.with_extension("py"));
-        if base.extension().is_none() {
-            candidates.push(base.join("__init__.py"));
-        }
-    }
-
-    for cand in candidates {
-        let abs = root.join(&cand);
-        if abs.exists()
-            && let Ok(rel) = abs.strip_prefix(root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known.contains(&rel_str) {
-                return Some(rel_str);
-            }
-        }
-    }
-    None
-}
-
-fn p_push_component(path: &mut PathBuf, comp: &str) {
-    for seg in comp.split('.') {
-        if !seg.is_empty() {
-            path.push(seg);
-        }
-    }
-}
-
-fn parse_java_dependencies(content: &str, root: &Path, known: &HashSet<String>) -> Vec<String> {
-    let mut deps = HashSet::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("import ") {
-            continue;
-        }
-        let rest = trimmed.trim_start_matches("import ").trim();
-        let is_static = rest.starts_with("static ");
-        let module = rest
-            .trim_start_matches("static ")
-            .split([' ', ';'])
-            .next()
-            .unwrap_or("")
-            .trim();
-        if module.ends_with(".*") {
-            let pkg = module.trim_end_matches(".*").replace('.', "/");
-            for prefix in [
-                format!("src/{}", pkg),
-                format!("src/main/java/{}", pkg),
-                format!("src/test/java/{}", pkg),
-            ] {
-                for k in known {
-                    if k.starts_with(&prefix) {
-                        deps.insert(k.clone());
-                    }
-                }
-            }
-            if is_static
-                && let Some(resolved) =
-                    resolve_java_import(module.trim_end_matches(".*"), root, known)
-            {
-                deps.insert(resolved);
-            }
-            continue;
-        }
-        if let Some(resolved) = resolve_java_import(module, root, known) {
-            deps.insert(resolved);
-        }
-    }
-    deps.into_iter().collect()
-}
-
-fn resolve_java_import(module: &str, root: &Path, known: &HashSet<String>) -> Option<String> {
-    let mut rel = module.replace('.', "/");
-    if rel.ends_with("/*") {
-        rel.truncate(rel.len().saturating_sub(2));
-    }
-    let candidates = vec![
-        root.join("src").join(&rel).with_extension("java"),
-        root.join("src/main/java").join(&rel).with_extension("java"),
-        root.join("src/test/java").join(&rel).with_extension("java"),
-    ];
-    for cand in candidates {
-        if cand.exists()
-            && let Ok(relpath) = cand.strip_prefix(root)
-        {
-            let rel_str = relpath.to_string_lossy().replace('\\', "/");
-            if known.contains(&rel_str) {
-                return Some(rel_str);
-            }
-        }
-    }
-    None
-}
-
-fn extract_string_literal(line: &str) -> Option<String> {
-    let bytes = line.as_bytes();
-    let mut start = None;
-    for (i, b) in bytes.iter().enumerate() {
-        if *b == b'"' || *b == b'\'' {
-            start = Some((i + 1, *b));
-            break;
-        }
-    }
-    if let Some((s, quote)) = start {
-        let rest = &bytes[s..];
-        if let Some(end) = rest.iter().position(|b| *b == quote) {
-            return Some(String::from_utf8_lossy(&rest[..end]).to_string());
-        }
-    }
-    None
-}
-
-fn resolve_relative_js(
-    import_path: &str,
-    parent: &Path,
-    root: &Path,
-    known: &HashSet<String>,
-) -> Option<String> {
-    let mut base = parent.to_path_buf();
-    for comp in Path::new(import_path).components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                base.pop();
-            }
-            Component::Normal(seg) => {
-                base.push(seg);
-            }
-            _ => {}
-        }
-    }
-
-    let mut candidates = Vec::new();
-    if base.extension().is_some() {
-        candidates.push(base.clone());
-    } else {
-        for ext in ["ts", "tsx", "js", "jsx"] {
-            candidates.push(base.with_extension(ext));
-        }
-    }
-    for cand in candidates {
-        let abs = root.join(&cand);
-        if abs.exists()
-            && let Ok(rel) = abs.strip_prefix(root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known.contains(&rel_str) {
-                return Some(rel_str);
-            }
-        }
-    }
-    None
-}
-
-fn git_status_timeout() -> Duration {
-    let ms = std::env::var(GIT_STATUS_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&ms| ms > 0)
-        .unwrap_or(DEFAULT_GIT_STATUS_TIMEOUT_MS);
-    Duration::from_millis(ms)
-}
-
-fn output_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-) -> std::io::Result<std::process::Output> {
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd.spawn()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(_status) = child.try_wait()? {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(COMMAND_POLL_INTERVAL_MS));
-    }
-    child.wait_with_output()
-}
-
-fn discover_git_changes(root: &str) -> Vec<String> {
-    let root_path = PathBuf::from(root);
-    let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args(["-c", "core.quotepath=false"])
-        .arg("status")
-        .arg("--porcelain")
-        .arg("-uall");
-    let output = output_with_timeout(&mut cmd, git_status_timeout());
-    match output {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| {
-                if line.len() <= 3 {
-                    return None;
-                }
-                let status = &line[..2];
-                if status.starts_with('D') {
-                    return None;
-                }
-                let mut path_part = line[3..].trim();
-                if let Some(idx) = path_part.rfind(" -> ") {
-                    path_part = &path_part[idx + 4..];
-                }
-                if path_part.ends_with('/') {
-                    return None;
-                }
-                let candidate = root_path.join(path_part);
-                if candidate.is_file()
-                    && let Ok(rel) = candidate.strip_prefix(&root_path)
-                {
-                    return Some(rel.to_string_lossy().replace('\\', "/"));
-                }
-                None
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 fn format_architecture_summary(
     req: &ImpactRequest,
     used_git_changes: bool,
@@ -1402,6 +861,9 @@ fn format_architecture_summary(
     let mut lines = Vec::new();
     lines.push("架构影响分析（architecture_summary）".to_string());
     lines.push(format!("目标: {}", req.target));
+    if let Some(granularity) = req.granularity.as_deref() {
+        lines.push(format!("粒度: {granularity}"));
+    }
     if let Some(root) = req.root.as_deref() {
         lines.push(format!("root: {root}"));
     }
@@ -1494,6 +956,133 @@ fn format_architecture_summary(
     lines.join("\n")
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct SymbolImpact {
+    target: String,
+    changed_symbols: Vec<String>,
+    upstream_symbols: Vec<String>,
+    downstream_symbols: Vec<String>,
+    // Keep file-level lists in `upstream`/`downstream` for compatibility.
+    upstream: Vec<String>,
+    downstream: Vec<String>,
+}
+
+fn format_symbol_architecture_summary(
+    req: &ImpactRequest,
+    used_git_changes: bool,
+    impacts: &[SymbolImpact],
+    auto_summary: Option<&DiscoverySummary>,
+    auto_warnings: &[String],
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("架构影响分析（architecture_summary）".to_string());
+    lines.push(format!("目标: {}", req.target));
+    lines.push("粒度: symbol (Rust)".to_string());
+    if let Some(root) = req.root.as_deref() {
+        lines.push(format!("root: {root}"));
+    }
+    lines.push(format!("自动发现: {}", if req.auto.unwrap_or(false) { "开启" } else { "关闭" }));
+
+    let changed_count = req.changed_files.as_ref().map(Vec::len).unwrap_or(0);
+    if used_git_changes {
+        lines.push("变更来源: git status".to_string());
+    } else if changed_count > 0 {
+        lines.push(format!("变更来源: 参数 changed_files（{changed_count} 个）"));
+    }
+
+    let shown = impacts.len().min(MAX_SUMMARY_TARGETS);
+    lines.push(format!("分析目标: {}（展示 {shown}）", impacts.len()));
+    lines.push(String::new());
+
+    for impact in impacts.iter().take(MAX_SUMMARY_TARGETS) {
+        lines.push(format!("• {}", impact.target));
+        lines.push(format!(
+            "  changed_symbols: {} -> {}",
+            impact.changed_symbols.len(),
+            format_compact_list(&impact.changed_symbols, MAX_LIST_ITEMS)
+        ));
+        lines.push(format!(
+            "  downstream(symbol): {} -> {}",
+            impact.downstream_symbols.len(),
+            format_compact_list(&impact.downstream_symbols, MAX_LIST_ITEMS)
+        ));
+        lines.push(format!(
+            "  upstream(symbol): {} -> {}",
+            impact.upstream_symbols.len(),
+            format_compact_list(&impact.upstream_symbols, MAX_LIST_ITEMS)
+        ));
+        lines.push(format!(
+            "  downstream(file): {} -> {}",
+            impact.downstream.len(),
+            format_compact_list(&impact.downstream, MAX_LIST_ITEMS)
+        ));
+        lines.push(format!(
+            "  upstream(file): {} -> {}",
+            impact.upstream.len(),
+            format_compact_list(&impact.upstream, MAX_LIST_ITEMS)
+        ));
+    }
+    if impacts.len() > MAX_SUMMARY_TARGETS {
+        lines.push(format!("… 省略 {} 个目标。", impacts.len() - MAX_SUMMARY_TARGETS));
+    }
+
+    if !auto_warnings.is_empty() {
+        lines.push(String::new());
+        lines.push("自动发现警告:".to_string());
+        for w in auto_warnings.iter().take(5) {
+            lines.push(format!("- {w}"));
+        }
+        if auto_warnings.len() > 5 {
+            lines.push(format!("… 省略 {} 条。", auto_warnings.len() - 5));
+        }
+    }
+
+    if let Some(summary) = auto_summary {
+        lines.push(String::new());
+        lines.push(format!(
+            "自动发现统计: total_files={} limit={} truncated={}",
+            summary.total_files, summary.limit, summary.truncated
+        ));
+        lines.push(format!(
+            "预算: max_file_bytes={} max_total_bytes={} max_parse_ms={}",
+            summary.max_file_bytes, summary.max_total_bytes, summary.max_parse_ms
+        ));
+        lines.push(format!(
+            "消耗: parsed_files={} skipped_large_files={} total_bytes={} elapsed_ms={}",
+            summary.parsed_files,
+            summary.skipped_large_files,
+            summary.total_bytes,
+            summary.elapsed_ms
+        ));
+        if summary.truncated {
+            if let Some(reason) = summary.truncated_reason.as_deref() {
+                lines.push(format!("截断原因: {reason}"));
+            }
+            lines.push("提示: 已触发自动发现截断，详见 JSON 中的 auto_summary。".to_string());
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn sorted_strings(set: HashSet<String>) -> Vec<String> {
+    let mut out = set.into_iter().collect::<Vec<_>>();
+    out.sort();
+    out
+}
+
+fn map_symbol_files(symbol_ids: &[String], id_to_file: &HashMap<String, String>) -> Vec<String> {
+    let mut files = HashSet::<String>::new();
+    for id in symbol_ids {
+        if let Some(file) = id_to_file.get(id) {
+            files.insert(file.clone());
+        }
+    }
+    let mut out = files.into_iter().collect::<Vec<_>>();
+    out.sort();
+    out
+}
+
 fn spawn_arch_webhook(url: String, edges: Vec<SourceEdge>) {
     tokio::spawn(async move {
         let client = Client::new();
@@ -1506,16 +1095,31 @@ fn spawn_arch_webhook(url: String, edges: Vec<SourceEdge>) {
 }
 
 fn format_graph_summary(payload: &Value) -> String {
-    let nodes = payload
-        .get("nodes")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    let edges = payload
-        .get("edges")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
+    let (nodes, edges) = if let Some(sym) = payload.get("symbol_graph").and_then(Value::as_object) {
+        let n = sym
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let e = sym
+            .get("edges")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        (n, e)
+    } else {
+        let n = payload
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let e = payload
+            .get("edges")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        (n, e)
+    };
     let git_edges = payload
         .get("edges")
         .and_then(Value::as_array)
@@ -1528,6 +1132,9 @@ fn format_graph_summary(payload: &Value) -> String {
 
     let mut lines = Vec::new();
     lines.push("依赖图（architecture_graph）".to_string());
+    if payload.get("symbol_graph").is_some() {
+        lines.push("粒度: symbol (Rust)".to_string());
+    }
     lines.push(format!("节点: {nodes}"));
     lines.push(format!("边: {edges}"));
     if git_edges > 0 {

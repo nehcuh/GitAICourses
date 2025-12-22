@@ -85,7 +85,8 @@ git clone https://github.com/yourusername/gitai.git
 cd gitai
 
 # 2. 初始化环境（安装 opengrep，配置 rules 和 queries）
-# 这将自动配置 ~/.cache/gitai/ 下的扫描规则和 Tree-sitter 查询
+# 这将自动配置 ~/.cache/gitai/ 下的扫描规则和 Tree-sitter 查询（也支持用 $GITAI_QUERIES_DIR 覆盖 queries 目录）
+# v3 Rust 语义图谱会读取 `queries/rust/symbols.scm` 与 `queries/rust/calls.scm`（优先查找项目根目录下 `.gitai/queries/`）
 python3 scripts/setup_env.py
 
 # 3. 构建项目
@@ -264,10 +265,10 @@ GitAI 提供以下 MCP Tools：
 | ---------------------- | -------- | ---- |
 | `echo`                 | 回显 `message`（调试/连通性测试） | Text |
 | `scan_opengrep`        | 扫描代码片段（优先 opengrep/semgrep-rules，失败回退 mock 关键词；`scan_file=true` 且 `code` 为空时读取 `path` 文件/目录） | Text + JSON |
-| `architecture_summary` | 依赖影响摘要（支持 `edges/files` 输入，或 `auto=true` 自动扫描多语言依赖） | Text + JSON |
-| `architecture_graph`   | 依赖图构建（支持 `edges/files` 输入，或 `auto=true` 自动扫描） | Text + JSON |
+| `architecture_summary` | 依赖影响摘要（支持 `edges/files` 输入，或 `auto=true` 自动扫描；可选 `granularity=file|symbol`，symbol 当前仅 Rust） | Text + JSON |
+| `architecture_graph`   | 依赖图构建（支持 `edges/files` 输入，或 `auto=true` 自动扫描；可选 `granularity=file|symbol`，symbol 当前仅 Rust） | Text + JSON |
 | `github_issue_context` | 拉取 GitHub Issue 并抽取验收标准（AC/checklist），用于需求对齐 | Text + JSON |
-| `validate_jsonl`       | 校验 JSONL 文件（`scan`/`arch`/`guard`/`any`） | Text + JSON |
+| `validate_jsonl`       | 校验 JSONL 文件（`scan`/`arch`/`guard`/`symbol_graph`/`any`） | Text + JSON |
 | `suggest_fix`          | 基于扫描结果/可选代码片段/依赖上下文，生成 LLM 修复提示 | Text + JSON |
 
 ## 📚 开发路线图（进度）

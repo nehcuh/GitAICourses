@@ -107,6 +107,8 @@ flowchart LR
 - Guard 实时流：`EventSource('/guard/events')` 订阅守护报告列表；历史查询 `GET /guard/results?offset=&limit=`，仪表盘 `/guard/dashboard`。
 - 架构实时流：`EventSource('/arch/events?auth=<ARCH_TOKEN>')` 获取最新边集；渲染可用 Mermaid/Graphviz，接收数据即刻增量更新。
 - 历史/分页：`GET /scan/results?offset=&limit=&severity=&path=&q=`，如启用 token 追加 `auth=<SCAN_INGEST_TOKEN>`。
+- 扫描 Run 历史：`GET /scan/runs?offset=&limit=&since_ms=&until_ms=`；按 Run 查看：`GET /scan/history?scan_id=&offset=&limit=&severity=&path=&q=`。
+- AI 修复提示：`POST /scan/suggest_fix?auth=<SCAN_INGEST_TOKEN>`（body 含 `vulnerability`，返回 `payload.prompt` + 可选 `code_snippets`）。
 - 持久化文件校验：如发现前端读取异常，可触发 MCP `validate_jsonl` 检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH`，或 `validate_jsonl(kind=guard)` 检查 `GUARD_STORE_PATH`。
 
 #### 前端 JS 订阅示例

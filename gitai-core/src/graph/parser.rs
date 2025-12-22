@@ -10,14 +10,15 @@ pub trait LanguageParser: Send + Sync {
     /// file_path: 当前文件相对 root 的路径
     /// content: 文件内容
     fn parse_imports(
-        &self, 
-        root: &Path, 
-        file_path: &Path, 
+        &self,
+        root: &Path,
+        file_path: &Path,
         content: &str,
-        known_files: &std::collections::HashSet<String>
+        known_files: &std::collections::HashSet<String>,
     ) -> Vec<String>;
 }
 
+#[derive(Default)]
 pub struct BasicRegexParser;
 
 impl BasicRegexParser {
@@ -32,11 +33,11 @@ impl LanguageParser for BasicRegexParser {
     }
 
     fn parse_imports(
-        &self, 
-        root: &Path, 
-        file_path: &Path, 
+        &self,
+        root: &Path,
+        file_path: &Path,
         content: &str,
-        known_files: &std::collections::HashSet<String>
+        known_files: &std::collections::HashSet<String>,
     ) -> Vec<String> {
         let ext = file_path.extension().and_then(|e| e.to_str()).unwrap_or("");
         match ext {
@@ -44,11 +45,11 @@ impl LanguageParser for BasicRegexParser {
             "py" => {
                 let file_str = file_path.to_string_lossy().to_string();
                 parse_python_dependencies(content, &file_str, root, known_files)
-            },
+            }
             "js" | "jsx" | "ts" | "tsx" => {
                 let file_str = file_path.to_string_lossy().to_string();
                 parse_js_ts_dependencies(content, &file_str, root, known_files)
-            },
+            }
             "java" => parse_java_dependencies(content, root, known_files),
             _ => Vec::new(),
         }
@@ -110,7 +111,11 @@ fn extract_path(raw: &str) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join("::")) }
 }
 
-pub(crate) fn resolve_to_file(mod_path: &str, root: &Path, known: &HashSet<String>) -> Option<String> {
+pub(crate) fn resolve_to_file(
+    mod_path: &str,
+    root: &Path,
+    known: &HashSet<String>,
+) -> Option<String> {
     let mut parts: Vec<&str> = mod_path.split("::").collect();
     while !parts.is_empty() {
         let candidate = root.join("src").join(parts.join("/")).with_extension("rs");
@@ -131,10 +136,18 @@ pub(crate) fn resolve_to_file(mod_path: &str, root: &Path, known: &HashSet<Strin
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::path::PathBuf;
 
     #[test]
     fn test_parse_rust_dependencies() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+
+        let src_graph = root.join("src/graph");
+        std::fs::create_dir_all(&src_graph).unwrap();
+        std::fs::write(src_graph.join("discovery.rs"), "").unwrap();
+        std::fs::write(src_graph.join("parser.rs"), "").unwrap();
+        std::fs::write(root.join("src/foo.rs"), "").unwrap();
+
         let content = r#"
             use crate::graph::discovery::DiscoveryEngine;
             use crate::graph::parser::LanguageParser;
@@ -142,34 +155,17 @@ mod tests {
             use std::collections::HashMap; // external, ignored
         "#;
 
-        let root = PathBuf::from("/test/root");
         let mut known = HashSet::new();
-        known.insert("graph/discovery.rs".to_string());
-        known.insert("graph/parser.rs".to_string());
-        known.insert("foo.rs".to_string());
+        known.insert("src/graph/discovery.rs".to_string());
+        known.insert("src/graph/parser.rs".to_string());
+        known.insert("src/foo.rs".to_string());
 
-        // We need to mock file existence checks or just rely on the logic that checks `known` mostly.
-        // The current implementation checks `if candidate.exists()`.
-        // This makes unit testing hard without a real filesystem.
-        // However, we can see `resolve_to_file` does `candidate.exists()`.
-        // To test strictly logic, we might need to refactor `resolve_to_file` to take a checker or trait.
-        // For now, let's just test the logic that *doesn't* rely on file system if possible, 
-        // OR rely on the fact that if I run this test, I can't easily mock FS without a crate like `tempfile` or a trait.
-        
-        // Actually, looking at `resolve_to_file`:
-        // it constructs a path `root/src/.../file.rs` and checks `.exists()`.
-        // If I use a fake root, it won't exist on my disk.
-        
-        // Strategy: We can skip FS check if we want, or use `tempfile` to create structure.
-        // But for a quick verification, maybe I should just look at the `extract_path` logic which is pure.
-        
-        let path = extract_path("graph::discovery::DiscoveryEngine");
-        assert_eq!(path.as_deref(), Some("graph::discovery"));
-        
-        let path2 = extract_path("foo::Bar");
-        assert_eq!(path2.as_deref(), Some("foo"));
+        let deps = parse_rust_dependencies(content, root, &known);
+        assert!(deps.contains(&"src/graph/discovery.rs".to_string()));
+        assert!(deps.contains(&"src/graph/parser.rs".to_string()));
+        assert!(deps.contains(&"src/foo.rs".to_string()));
     }
-    
+
     #[test]
     fn test_extract_path() {
         assert_eq!(extract_path("foo::bar::Baz").as_deref(), Some("foo::bar"));

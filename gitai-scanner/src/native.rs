@@ -2,13 +2,14 @@ use gitai_core::{Location, Severity, Vulnerability};
 use std::path::Path;
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator};
 
+#[derive(Default)]
 pub struct NativeScanner {
     // rules?
 }
 
 impl NativeScanner {
     pub fn new() -> Self {
-        Self {}
+        Self::default()
     }
 
     pub fn scan_file(&self, path: &Path, content: &str) -> Vec<Vulnerability> {
@@ -31,7 +32,8 @@ impl NativeScanner {
 
         // Rule 1: Check for unsafe blocks
         let query_str = "(unsafe_block) @unsafe";
-        let query = Query::new(&tree_sitter_rust::LANGUAGE.into(), query_str).expect("Invalid query");
+        let query =
+            Query::new(&tree_sitter_rust::LANGUAGE.into(), query_str).expect("Invalid query");
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
 
@@ -39,13 +41,14 @@ impl NativeScanner {
             for capture in m.captures {
                 let node = capture.node;
                 let start_line = node.start_position().row as u32 + 1;
-                
+
                 findings.push(Vulnerability {
                     id: "RUST-001".to_string(),
                     severity: Severity::Medium,
                     title: "Unsafe block detected".to_string(),
                     description: "Avoid unsafe blocks unless absolutely necessary.".to_string(),
-                    remediation: "Wrap in safe abstraction or verify safety invariants.".to_string(),
+                    remediation: "Wrap in safe abstraction or verify safety invariants."
+                        .to_string(),
                     location: Location {
                         file: path.to_string_lossy().to_string(),
                         line: start_line,
@@ -53,7 +56,7 @@ impl NativeScanner {
                 });
             }
         }
-        
+
         findings
     }
 
@@ -72,8 +75,9 @@ impl NativeScanner {
                 function: (identifier) @func
                 (#eq? @func "eval"))
         "#;
-        
-        let query = Query::new(&tree_sitter_python::LANGUAGE.into(), query_str).expect("Invalid query");
+
+        let query =
+            Query::new(&tree_sitter_python::LANGUAGE.into(), query_str).expect("Invalid query");
         let mut cursor = QueryCursor::new();
         let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
 
@@ -87,7 +91,9 @@ impl NativeScanner {
                     severity: Severity::High,
                     title: "Usage of eval() detected".to_string(),
                     description: "eval() allows arbitrary code execution.".to_string(),
-                    remediation: "Use ast.literal_eval if parsing literals, or avoid dynamic execution.".to_string(),
+                    remediation:
+                        "Use ast.literal_eval if parsing literals, or avoid dynamic execution."
+                            .to_string(),
                     location: Location {
                         file: path.to_string_lossy().to_string(),
                         line: start_line,

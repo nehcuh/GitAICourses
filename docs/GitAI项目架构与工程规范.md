@@ -118,6 +118,9 @@ LLM 可调用的原子能力列表：
 4. `architecture_summary(...)`
    - 行为：对 `target` 进行依赖影响分析。输入可提供 `edges`（from->to）或 `files`（file -> deps[]），
      `target` 为分析起点；`changed_files` 可选用于逐项计算影响。
+   - 粒度：可选 `granularity: "file" | "symbol"`（默认 `file`）。`symbol` 当前仅支持 Rust，且必须 `auto: true`；
+     `symbol` 模式会输出 `symbol_graph`（`SymbolGraphV1`：schema_version/language/nodes/edges），并在 impacts 中附带
+     `upstream_symbols/downstream_symbols`（同时保留文件级 upstream/downstream 便于兼容）。
    - 自动扫描：`auto: true` + `root` 可自动扫描多语言依赖（Rust/JS/TS/Python/Java），并可选自动收集
      `git status --porcelain -uall` 的变更文件（`include_git_changes`，CLI：
      `gitai-cli mcp --include-git-changes=false`）。
@@ -127,6 +130,8 @@ LLM 可调用的原子能力列表：
 
 5. `architecture_graph(...)`
    - 行为：返回依赖图（nodes/edges）。输入同上（`edges/files` 或 `auto` 自动扫描）。
+   - 粒度：可选 `granularity: "file" | "symbol"`（默认 `file`）。`symbol` 当前仅支持 Rust，且必须 `auto: true`；
+     `symbol` 模式返回 `symbol_graph`（`SymbolGraphV1`），用于符号级调用关系图谱。
    - 大仓库保护：同 `architecture_summary`。
    - 返回：Text（人类可读摘要） + Text（JSON：graph + auto_summary 等结构化数据）。
 
@@ -134,7 +139,7 @@ LLM 可调用的原子能力列表：
    - 行为：拉取 GitHub Issue 并抽取验收标准（AC/checklist），为需求对齐提供结构化上下文。
    - 返回：Text（人类可读摘要） + Text（JSON：`RequirementContext`）。
 
-7. `validate_jsonl(path: String, kind?: \"scan\"|\"arch\"|\"guard\"|\"any\")`
+7. `validate_jsonl(path: String, kind?: \"scan\"|\"arch\"|\"guard\"|\"symbol_graph\"|\"any\")`
    - 行为：校验 JSONL 文件逐行 JSON，并按 `kind` 选择 schema hint（扫描结果/架构边/guard 报告/任意 JSON）。
    - 返回：Text（人类可读摘要） + Text（JSON：统计 + 错误行明细）。
 

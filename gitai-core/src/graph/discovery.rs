@@ -1,9 +1,9 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::fs;
-use serde::{Deserialize, Serialize};
 
 use crate::graph::parser::LanguageParser;
 
@@ -11,9 +11,18 @@ const TOP_DIR_LIMIT: usize = 8;
 const DEFAULT_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_MAX_PARSE_MS: u64 = 5_000;
-const IGNORED_DIRS: &[&str] = &[
-    ".git", "target", ".venv", "venv", ".direnv", "node_modules", "dist", "build", ".mypy_cache",
-    ".pytest_cache", "__pycache__",
+pub const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    ".venv",
+    "venv",
+    ".direnv",
+    "node_modules",
+    "dist",
+    "build",
+    ".mypy_cache",
+    ".pytest_cache",
+    "__pycache__",
 ];
 
 const DEFAULT_GIT_STATUS_TIMEOUT_MS: u64 = 3_000;
@@ -166,11 +175,7 @@ pub struct DiscoveryEngine {
 
 impl DiscoveryEngine {
     pub fn new(limit: usize, guardrails: AutoDiscoveryGuardrails) -> Self {
-        Self {
-            parsers: HashMap::new(),
-            limit,
-            guardrails,
-        }
+        Self { parsers: HashMap::new(), limit, guardrails }
     }
 
     pub fn register_parser(&mut self, parser: Arc<dyn LanguageParser>) {
@@ -183,7 +188,7 @@ impl DiscoveryEngine {
         let root_path = PathBuf::from(root);
         let mut files = Vec::new();
         let mut stats = DiscoveryStats::new(self.limit, self.guardrails);
-        
+
         collect_source_files(&root_path, &mut files, &root_path, &mut stats, &self.parsers);
 
         if stats.truncated {
@@ -196,7 +201,7 @@ impl DiscoveryEngine {
         }
 
         let mut file_dep_map = Vec::new();
-        
+
         for file in files {
             if stats.should_abort() {
                 break;
@@ -225,9 +230,13 @@ impl DiscoveryEngine {
             stats.total_bytes = stats.total_bytes.saturating_add(size);
             stats.parsed_files += 1;
 
-            let ext = Path::new(&file).extension().and_then(|e| e.to_str()).unwrap_or("");
+            let ext = Path::new(&file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("");
             if let Some(parser) = self.parsers.get(ext) {
-                let deps = parser.parse_imports(&root_path, Path::new(&file), &content, &known_files);
+                let deps =
+                    parser.parse_imports(&root_path, Path::new(&file), &content, &known_files);
                 file_dep_map.push(FileDeps { file: file.clone(), deps });
             }
         }
@@ -272,19 +281,17 @@ fn collect_source_files(
                 if stats.truncated {
                     return;
                 }
-            } else if file_type.is_file() {
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    if parsers.contains_key(ext) {
-                        if let Ok(rel) = path.strip_prefix(base) {
-                            let rel_str = rel.to_string_lossy().replace('\\', "/");
-                            stats.record_file(&rel_str);
-                            if stats.truncated {
-                                return;
-                            }
-                            out.push(rel_str);
-                        }
-                    }
+            } else if file_type.is_file()
+                && let Some(ext) = path.extension().and_then(|e| e.to_str())
+                && parsers.contains_key(ext)
+                && let Ok(rel) = path.strip_prefix(base)
+            {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                stats.record_file(&rel_str);
+                if stats.truncated {
+                    return;
                 }
+                out.push(rel_str);
             }
         }
     }
