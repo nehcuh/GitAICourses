@@ -29,6 +29,22 @@ pub struct FindingStats {
     pub total: usize,
 }
 
+impl FindingStats {
+    pub fn from_findings(findings: &[Vulnerability]) -> Self {
+        let mut stats = FindingStats::default();
+        for f in findings {
+            stats.total += 1;
+            match f.severity {
+                crate::Severity::Critical => stats.critical += 1,
+                crate::Severity::High => stats.high += 1,
+                crate::Severity::Medium => stats.medium += 1,
+                crate::Severity::Low => stats.low += 1,
+            }
+        }
+        stats
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardDecision {
     pub status: DecisionStatus,
@@ -48,6 +64,52 @@ pub struct ScanReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suppressed: Vec<SuppressedFinding>,
     pub stats: FindingStats,
+}
+
+pub const SCAN_ENVELOPE_VERSION_V1: &str = "scan_envelope_v1";
+
+/// 统一、版本化的扫描输出格式，跨 CLI/MCP/Web 一致。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanEnvelopeV1 {
+    pub version: String,
+    pub engine: String,
+    pub used_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub remote_used: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed: Vec<SuppressedFinding>,
+    pub stats: FindingStats,
+    pub findings: Vec<Vulnerability>,
+}
+
+impl ScanEnvelopeV1 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: String,
+        used_fallback: bool,
+        fallback_reason: Option<String>,
+        remote_used: bool,
+        warnings: Vec<String>,
+        suppressed: Vec<SuppressedFinding>,
+        findings: Vec<Vulnerability>,
+    ) -> Self {
+        let stats = FindingStats::from_findings(&findings);
+        Self {
+            version: SCAN_ENVELOPE_VERSION_V1.to_string(),
+            engine,
+            used_fallback,
+            fallback_reason,
+            remote_used,
+            warnings,
+            suppressed,
+            stats,
+            findings,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

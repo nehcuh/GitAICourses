@@ -10,9 +10,13 @@ rust-version.workspace = true
 [dependencies]
 # 本地 crate
 gitai-core = { path = "../gitai-core" }
+gitai-devtools = { path = "../gitai-devtools" }
 
 # 异步运行时
 tokio.workspace = true
+
+# 并行处理
+rayon = "1.10"
 
 # 序列化
 serde.workspace = true
@@ -25,10 +29,14 @@ thiserror.workspace = true
 # 日志
 tracing.workspace = true
 
+# 系统路径
+dirs = "4.0"
+
 # Parsing
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-python.workspace = true
+tree-sitter-typescript.workspace = true
 # Add others if needed
 
 [dependencies.tempfile]
@@ -37,3 +45,7 @@ version = "3.13.0"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
+
+[[bench]]
+name = "scanner_benchmark"
+harness = false

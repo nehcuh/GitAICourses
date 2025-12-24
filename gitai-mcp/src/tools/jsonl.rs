@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use gitai_core::graph::symbol_graph::SymbolGraphV1;
-use gitai_core::{GuardReport, SourceEdge};
+use gitai_core::{GuardReport, ScanEnvelopeV1, SourceEdge};
 use gitai_scanner::Vulnerability;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ impl Default for JsonlValidateTool {
 #[derive(Deserialize)]
 struct ValidateRequest {
     path: String,
-    kind: Option<String>, // scan | arch | guard | symbol_graph | any
+    kind: Option<String>, // scan | scan_envelope | arch | guard | symbol_graph | any
 }
 
 #[async_trait]
@@ -44,14 +44,14 @@ impl Tool for JsonlValidateTool {
                 );
                 props.insert(
                     "kind".into(),
-                    json!({"type":"string","enum":["scan","arch","guard","symbol_graph","any"],"description":"Optional schema hint: scan (Vulnerability), arch (SourceEdge[] or SourceEdge), guard (GuardReport), symbol_graph (SymbolGraphV1), any (just JSON)"}),
+                    json!({"type":"string","enum":["scan","scan_envelope","arch","guard","symbol_graph","any"],"description":"Optional schema hint: scan (Vulnerability), scan_envelope (ScanEnvelopeV1), arch (SourceEdge[] or SourceEdge), guard (GuardReport), symbol_graph (SymbolGraphV1), any (just JSON)"}),
                 );
                 props
             });
 
         ToolInfo::new(
             "validate_jsonl",
-            "Validate a JSONL file for well-formed entries (scan results or arch edges).",
+            "Validate a JSONL file for well-formed entries (scan results, scan envelopes, arch edges, guard reports, or symbol graphs).",
             input_schema,
         )
     }
@@ -76,10 +76,11 @@ impl Tool for JsonlValidateTool {
             .trim()
             .to_ascii_lowercase();
         match kind.as_str() {
-            "scan" | "arch" | "guard" | "symbol_graph" | "any" => {}
+            "scan" | "scan_envelope" | "arch" | "guard" | "symbol_graph" | "any" => {}
             _ => {
                 return Err(McpError::InvalidParams(
-                    "kind must be one of: scan | arch | guard | symbol_graph | any".to_string(),
+                    "kind must be one of: scan | scan_envelope | arch | guard | symbol_graph | any"
+                        .to_string(),
                 ));
             }
         }
@@ -106,6 +107,7 @@ impl Tool for JsonlValidateTool {
                 total += 1;
                 let res = match kind.as_str() {
                     "scan" => serde_json::from_str::<Vulnerability>(trimmed).map(|_| ()),
+                    "scan_envelope" => serde_json::from_str::<ScanEnvelopeV1>(trimmed).map(|_| ()),
                     "arch" => {
                         if serde_json::from_str::<SourceEdge>(trimmed).is_ok() {
                             Ok(())
@@ -176,16 +178,45 @@ fn format_jsonl_summary(payload: &Value) -> String {
     lines.push(format!("类型: {kind}"));
     lines.push(format!("结果: {parsed}/{total}（错误 {errors}）"));
 
-    if let Some(errs) = payload.get("errors").and_then(Value::as_array) {
-        for e in errs.iter().take(5) {
-            let line = e.get("line").and_then(Value::as_u64).unwrap_or(0);
-            let msg = e.get("error").and_then(Value::as_str).unwrap_or("");
-            if line > 0 && !msg.is_empty() {
-                lines.push(format!("- line {line}: {msg}"));
-            }
+    // 添加类型特定的说明
+    match kind {
+        "scan" => {
+            lines.push("说明: 每行应为 Vulnerability 对象".to_string());
         }
-        if errs.len() > 5 {
-            lines.push(format!("… 省略 {} 条错误。", errs.len() - 5));
+        "scan_envelope" => {
+            lines.push(
+                "说明: 每行应为 ScanEnvelopeV1 对象（包含 version, engine, findings 等）"
+                    .to_string(),
+            );
+        }
+        "arch" => {
+            lines.push("说明: 每行应为 SourceEdge 对象或 SourceEdge 数组".to_string());
+        }
+        "guard" => {
+            lines.push("说明: 每行应为 GuardReport 对象".to_string());
+        }
+        "symbol_graph" => {
+            lines.push("说明: 每行应为 SymbolGraphV1 对象".to_string());
+        }
+        _ => {
+            lines.push("说明: 仅验证 JSON 格式，不检查 schema".to_string());
+        }
+    }
+
+    if let Some(errs) = payload.get("errors").and_then(Value::as_array) {
+        if !errs.is_empty() {
+            lines.push(String::new());
+            lines.push("错误详情（最多显示 5 条）：".to_string());
+            for e in errs.iter().take(5) {
+                let line = e.get("line").and_then(Value::as_u64).unwrap_or(0);
+                let msg = e.get("error").and_then(Value::as_str).unwrap_or("");
+                if line > 0 && !msg.is_empty() {
+                    lines.push(format!("- Line {line}: {msg}"));
+                }
+            }
+            if errs.len() > 5 {
+                lines.push(format!("… 省略 {} 条错误。", errs.len() - 5));
+            }
         }
     }
 

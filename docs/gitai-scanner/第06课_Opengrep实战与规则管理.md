@@ -1,5 +1,9 @@
 # 第06课 Opengrep 实战与规则管理
 
+**版本**: v3.0+
+**Commit**: `22637bd68ed5cc415f6d1d4029e6ef214c412157`
+**模块**: gitai-scanner (opengrep) + gitai-mcp
+
 ## 知识点与目标
 - Opengrep/semgrep-rules 集成：二进制、规则路径、环境变量。
 - 扫描结果模型：`Vulnerability`（id/severity/title/description/remediation/location）。

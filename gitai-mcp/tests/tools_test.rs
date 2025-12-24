@@ -314,8 +314,12 @@ async fn test_scan_opengrep_fallback_to_mock() {
     assert!(text_at(&call_result, 0).contains("扫描结果"));
 
     let output = text_at(&call_result, 1);
-    let findings: serde_json::Value = serde_json::from_str(output).unwrap();
-    let arr = findings.as_array().unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(output).unwrap();
+    assert_eq!(
+        envelope.get("version").and_then(|v| v.as_str()),
+        Some(gitai_core::SCAN_ENVELOPE_VERSION_V1)
+    );
+    let arr = envelope.get("findings").and_then(|v| v.as_array()).unwrap();
     assert!(!arr.is_empty());
 }
 
@@ -370,8 +374,21 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
     assert_eq!(call_result.content.len(), 2);
     let output = text_at(&call_result, 1);
-    assert!(output.contains("semgrep-rule"));
-    assert!(output.contains("\"line\": 5"));
+    let envelope: serde_json::Value = serde_json::from_str(output).unwrap();
+    assert_eq!(
+        envelope.get("version").and_then(|v| v.as_str()),
+        Some(gitai_core::SCAN_ENVELOPE_VERSION_V1)
+    );
+    let findings = envelope.get("findings").and_then(|v| v.as_array()).unwrap();
+    let first = findings.first().unwrap();
+    assert_eq!(first.get("id").and_then(|v| v.as_str()), Some("semgrep-rule"));
+    assert_eq!(
+        first
+            .get("location")
+            .and_then(|l| l.get("line"))
+            .and_then(|l| l.as_u64()),
+        Some(5)
+    );
 }
 
 #[tokio::test]
@@ -404,8 +421,8 @@ async fn test_scan_opengrep_reads_file_when_code_empty() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let findings: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
-    let arr = findings.as_array().unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
+    let arr = envelope.get("findings").and_then(|v| v.as_array()).unwrap();
     assert!(!arr.is_empty());
     let fallback_count = arr
         .iter()
@@ -445,8 +462,8 @@ async fn test_scan_opengrep_reads_directory() {
     assert!(response.is_success());
     let result = response.result.unwrap();
     let call_result: CallToolResult = serde_json::from_value(result).unwrap();
-    let findings: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
-    let arr = findings.as_array().unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
+    let arr = envelope.get("findings").and_then(|v| v.as_array()).unwrap();
     assert!(!arr.is_empty());
     let fallback_count = arr
         .iter()
@@ -1637,4 +1654,153 @@ async fn test_suggest_fix_resolves_downstream() {
     // DiscoveryEngine returns relative paths like "src/lib.rs".
     // So downstream list will contain "src/lib.rs".
     assert!(downstream.iter().any(|v| v.as_str() == Some("src/lib.rs")));
+}
+
+#[tokio::test]
+async fn validate_jsonl_scan_envelope() {
+    use gitai_core::ScanEnvelopeV1;
+    use std::io::Write;
+
+    let _lock = lock_env();
+
+    // Create a temporary JSONL file with ScanEnvelopeV1 entries
+    let temp_file = tempfile::NamedTempFile::new().unwrap();
+    let path = temp_file.path().to_str().unwrap();
+
+    // Write valid ScanEnvelopeV1 entries
+    let envelope1 =
+        ScanEnvelopeV1::new("native+mock".to_string(), false, None, false, vec![], vec![], vec![]);
+
+    let envelope2 = ScanEnvelopeV1::new(
+        "opengrep+native+mock".to_string(),
+        false,
+        None,
+        false,
+        vec![],
+        vec![],
+        vec![],
+    );
+
+    let mut file = std::fs::File::create(path).unwrap();
+    writeln!(file, "{}", serde_json::to_string(&envelope1).unwrap()).unwrap();
+    writeln!(file, "{}", serde_json::to_string(&envelope2).unwrap()).unwrap();
+    // Add an invalid entry
+    writeln!(file, "{{invalid json}}").unwrap();
+    drop(file);
+
+    // Create server and register tool
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(tools::JsonlValidateTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient").with_version("1.0.0");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    // Create tools/call request for validate_jsonl with kind=scan_envelope
+    let request = Request::new(1, "tools/call").with_params(json!({
+        "name": "validate_jsonl",
+        "arguments": {
+            "path": path,
+            "kind": "scan_envelope"
+        }
+    }));
+
+    // Handle request
+    let response = server.handle_request(request).await.unwrap();
+
+    // Verify response
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+
+    // Should have 2 successful parses (envelope1 and envelope2)
+    let text = text_at(&call_result, 1); // Second part is the JSON payload
+    let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+
+    assert_eq!(payload["path"], path);
+    assert_eq!(payload["kind"], "scan_envelope");
+    assert_eq!(payload["total"], 3); // 2 valid + 1 invalid
+    assert_eq!(payload["parsed"], 2); // 2 successfully parsed
+    assert_eq!(payload["errors"].as_array().unwrap().len(), 1); // 1 error
+
+    // Verify the error is on line 3
+    let error = &payload["errors"][0];
+    assert_eq!(error["line"], 3);
+}
+
+#[tokio::test]
+async fn test_fetch_devops_story_tool_info() {
+    let mut server = McpServer::with_default_config();
+    let tool = FetchDevOpsStoryTool::default();
+    server.tool_registry_mut().register(Arc::new(tool)).unwrap();
+
+    let client_info = ClientInfo::new("TestClient").with_version("1.0.0");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    // Create tools/list request
+    let request = Request::new(1, "tools/list");
+
+    // Handle request
+    let response = server.handle_request(request).await.unwrap();
+
+    // Verify response
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let tools_result: ListToolsResult = serde_json::from_value(result).unwrap();
+
+    assert_eq!(tools_result.tools.len(), 1);
+    assert_eq!(tools_result.tools[0].name, "fetch_devops_story");
+    assert!(tools_result.tools[0].description.contains("DevOps"));
+}
+
+#[tokio::test]
+async fn test_fetch_devops_story_no_provider_error() {
+    let mut server = McpServer::with_default_config();
+    let tool = FetchDevOpsStoryTool::new(vec![]); // No providers configured
+    server.tool_registry_mut().register(Arc::new(tool)).unwrap();
+
+    let client_info = ClientInfo::new("TestClient").with_version("1.0.0");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    // Create tools/call request with no providers available
+    let request = Request::new(1, "tools/call").with_params(json!({
+        "name": "fetch_devops_story",
+        "arguments": {
+            "id": "DEV-123",
+            "provider": "auto"
+        }
+    }));
+
+    // Handle request - should return an error response
+    let result = server.handle_request(request).await;
+
+    // Should get an error or error result
+    match result {
+        Ok(response) => {
+            // If we get a response, it should contain an error
+            if let Some(error_obj) = response.error {
+                assert!(
+                    error_obj.message.contains("No available provider")
+                        || error_obj.message.contains("Invalid params")
+                );
+            } else if let Some(result_val) = response.result {
+                let call_result: CallToolResult = serde_json::from_value(result_val).unwrap();
+                assert_eq!(call_result.is_error, Some(true));
+            } else {
+                panic!("Expected either error or error result");
+            }
+        }
+        Err(e) => {
+            // Or handle_request itself returns an error
+            assert!(
+                e.to_string().contains("No available provider")
+                    || e.to_string().contains("Invalid params")
+            );
+        }
+    }
 }

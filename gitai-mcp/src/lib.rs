@@ -45,7 +45,7 @@ pub use tool::{
     ToolRegistry,
 };
 pub use tools::{
-    ArchitectureGraphTool, ArchitectureTool, EchoTool, GitHubIssueContextTool, JsonlValidateTool,
-    MockScanTool, SuggestFixTool,
+    ArchitectureGraphTool, ArchitectureTool, EchoTool, FetchDevOpsStoryTool,
+    GitHubIssueContextTool, JsonlValidateTool, MockScanTool, SuggestFixTool,
 };
 pub use transport::StdioTransport;

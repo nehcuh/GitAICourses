@@ -199,6 +199,79 @@ rules:
     else:
         print_status(f"Rules found in {RULES_DIR}", "OK")
 
+def setup_config_templates():
+    print_status("Checking configuration templates...")
+    CONFIG_DIR = Path.home() / ".config" / "gitai"
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    llm_toml = CONFIG_DIR / "llm.toml"
+    if not llm_toml.exists():
+        content = """# GitAI LLM Configuration
+# Place this file in ~/.config/gitai/llm.toml
+
+# api_key = "sk-..."
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-3.5-turbo"
+# temperature = 0.2
+"""
+        llm_toml.write_text(content)
+        print_status(f"Created LLM config template at {llm_toml}", "OK")
+    else:
+        print_status(f"LLM config exists at {llm_toml}", "INFO")
+
+    prompts_toml = CONFIG_DIR / "prompts.toml"
+    if not prompts_toml.exists():
+        content = """# GitAI Prompts Configuration
+# Place this file in ~/.config/gitai/prompts.toml
+
+[suggest_fix]
+role = "You are a senior application security engineer. Produce targeted fix guidance."
+instructions = \"\"\"
+- For each finding: explain root cause, propose fix steps, and show minimal code change or pseudo-diff.
+- Do not invent code beyond provided snippets. If insufficient context, state what is missing.
+- Keep output concise, structured per finding.
+\"\"\"
+output_format = "Output format: list findings with fix summary and code suggestions (text or pseudo-diff). If unsure, ask for more context."
+
+[secure_fix]
+role = "You are a secure coding assistant."
+rules = \"\"\"
+Rules:
+- Do not assume missing context.
+- Prefer minimal, targeted changes.
+- Preserve behavior unless the requirement says otherwise.
+- Add tests when appropriate.
+\"\"\"
+workflow = \"\"\"
+Suggested workflow (using GitAI tools):
+1) If findings are missing: call `scan_opengrep` on the changed files/snippet.
+2) Call `architecture_summary` to understand blast radius.
+3) If requirements are missing: call `github_issue_context`.
+4) Call `suggest_fix` with vulnerabilities + requirements + architecture summary.
+5) Produce a patch and explain how it fixes each finding.
+\"\"\"
+
+[requirements_alignment]
+header = \"\"\"
+You are implementing a change for a requirement.
+
+Goals:
+1) Match the acceptance criteria (AC) precisely.
+2) Avoid scope creep.
+3) If AC is missing/ambiguous, ask clarifying questions.
+
+Process:
+- If `RequirementContext` is not provided, fetch it first via `github_issue_context`.
+- Convert AC items into a checklist.
+- For each checklist item: point to the exact code change that satisfies it.
+- If something cannot be satisfied with the current diff, explain and propose next steps.
+\"\"\"
+"""
+        prompts_toml.write_text(content)
+        print_status(f"Created Prompts config template at {prompts_toml}", "OK")
+    else:
+        print_status(f"Prompts config exists at {prompts_toml}", "INFO")
+
 def main():
     print_status("Starting GitAI Environment Setup...", "INFO")
     
@@ -210,6 +283,9 @@ def main():
     
     # 3. Setup Rules
     setup_semgrep_rules()
+
+    # 4. Setup Config Templates
+    setup_config_templates()
     
     print_status("-" * 40)
     print_status("Setup complete!", "OK")

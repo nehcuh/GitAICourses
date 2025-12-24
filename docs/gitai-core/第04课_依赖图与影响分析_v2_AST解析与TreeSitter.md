@@ -69,6 +69,6 @@ engine.register_parser(Arc::new(AstParser::new()));
 | **依赖** | 无 | 需要编译 C 代码（Tree-sitter 核心） |
 
 ## 课后挑战
-1. 完善 `AstParser` 对 TypeScript/Java/Go 的支持。
+1. 完善 `AstParser` 对更多语言的支持（v3 已实现：RS, PY, JS/TS, GO, C/CPP, JAVA）。
 2. 优化 Query 以支持更复杂的导入形式（如 Rust 的 `use crate::{A, B}`）。
 3. 实现一个混合模式：对大文件使用正则预筛选，对复杂文件使用 AST 精修。

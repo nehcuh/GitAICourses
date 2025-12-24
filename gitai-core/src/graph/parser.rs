@@ -414,7 +414,7 @@ fn extract_string_literal(line: &str) -> Option<String> {
     None
 }
 
-fn resolve_relative_js(
+pub(crate) fn resolve_relative_js(
     import_path: &str,
     parent: &Path,
     root: &Path,

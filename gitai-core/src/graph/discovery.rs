@@ -11,62 +11,60 @@ const TOP_DIR_LIMIT: usize = 8;
 const DEFAULT_MAX_FILE_BYTES: u64 = 512 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_MAX_PARSE_MS: u64 = 5_000;
-pub const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    ".venv",
-    "venv",
-    ".direnv",
-    "node_modules",
-    "dist",
-    "build",
-    ".mypy_cache",
-    ".pytest_cache",
-    "__pycache__",
-];
 
 const DEFAULT_GIT_STATUS_TIMEOUT_MS: u64 = 3_000;
 const GIT_STATUS_TIMEOUT_ENV: &str = "GITAI_GIT_STATUS_TIMEOUT_MS";
-const COMMAND_POLL_INTERVAL_MS: u64 = 10;
 
-pub fn discover_git_changes(root: &str) -> Vec<String> {
-    let root_path = PathBuf::from(root);
-    let mut cmd = std::process::Command::new("git");
+use crate::error::{GitAiError, Result};
+
+pub async fn discover_git_changes(root: &str) -> Result<Vec<String>> {
+    use tokio::process::Command;
+    let mut cmd = Command::new("git");
     cmd.current_dir(root)
         .args(["-c", "core.quotepath=false"])
         .arg("status")
-        .arg("--porcelain")
+        .arg("--porcelain=v1")
         .arg("-uall");
-    let output = output_with_timeout(&mut cmd, git_status_timeout());
-    match output {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter_map(|line| {
-                if line.len() <= 3 {
-                    return None;
-                }
-                let status = &line[..2];
-                if status.starts_with('D') {
-                    return None;
-                }
-                let mut path_part = line[3..].trim();
-                if let Some(idx) = path_part.rfind(" -> ") {
-                    path_part = &path_part[idx + 4..];
-                }
-                if path_part.ends_with('/') {
-                    return None;
-                }
-                let candidate = root_path.join(path_part);
-                if candidate.is_file()
-                    && let Ok(rel) = candidate.strip_prefix(&root_path)
-                {
-                    return Some(rel.to_string_lossy().replace('\\', "/"));
-                }
-                None
-            })
-            .collect(),
-        _ => Vec::new(),
+
+    // Ensure kill on drop
+    crate::process::configure_kill_on_drop(&mut cmd);
+
+    let output = crate::process::output_with_timeout(&mut cmd, git_status_timeout()).await?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(GitAiError::Git(format!("git status failed: {}", err.trim())));
     }
+
+    let out = String::from_utf8(output.stdout)?;
+    Ok(parse_git_status_porcelain(&out))
+}
+
+pub fn parse_git_status_porcelain(out: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in out.lines() {
+        let raw = line.trim_end();
+        if raw.len() < 4 {
+            continue;
+        }
+        let status = &raw[..2];
+        // Ignore deleted files (D) or unexpected states if needed, but allow untracked (??) and modified.
+        // We match gitai-cli's guard logic: ignore if starts or ends with D (deleted).
+        // Standard porcelain v1: XY PATH.
+        if status.starts_with('D') || status.ends_with('D') {
+            continue;
+        }
+
+        let mut path = raw[3..].trim();
+        // Handle renames: R  from -> to
+        if let Some((_, to)) = path.split_once(" -> ") {
+            path = to.trim();
+        }
+        if !path.is_empty() {
+            files.push(path.to_string());
+        }
+    }
+    files
 }
 
 fn git_status_timeout() -> Duration {
@@ -76,29 +74,6 @@ fn git_status_timeout() -> Duration {
         .filter(|&ms| ms > 0)
         .unwrap_or(DEFAULT_GIT_STATUS_TIMEOUT_MS);
     Duration::from_millis(ms)
-}
-
-fn output_with_timeout(
-    cmd: &mut std::process::Command,
-    timeout: Duration,
-) -> std::io::Result<std::process::Output> {
-    use std::process::Stdio;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = cmd.spawn()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(_status) = child.try_wait()? {
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "command timed out"));
-        }
-        std::thread::sleep(Duration::from_millis(COMMAND_POLL_INTERVAL_MS));
-    }
-    child.wait_with_output()
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -303,7 +278,7 @@ fn should_ignore_dir(path: &Path) -> bool {
     }
     path.file_name()
         .and_then(|n| n.to_str())
-        .map(|name| IGNORED_DIRS.contains(&name) || name.starts_with('.'))
+        .map(|name| crate::config::is_ignored_dir(name) || name.starts_with('.'))
         .unwrap_or(false)
 }
 
@@ -329,7 +304,10 @@ impl DiscoveryStats {
             limit,
             truncated: false,
             truncated_reason: None,
-            ignored_dirs: IGNORED_DIRS.iter().map(|s| s.to_string()).collect(),
+            ignored_dirs: crate::config::DEFAULT_IGNORED_DIRS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             language_counts: HashMap::new(),
             dir_counts: HashMap::new(),
             guardrails,

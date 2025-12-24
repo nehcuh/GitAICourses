@@ -14,9 +14,9 @@
       "command": "/path/to/target/debug/gitai-cli",
       "args": ["mcp", "--include-git-changes"],
       "env": {
-        "cwd": "/path/to/GitAICourses",
-        "OPENGREP_BIN": "/Users/huchen/.cargo/bin/opengrep",
-        "SEMGREP_RULES_PATH": "/Users/huchen/.cache/semgrep-rules",
+        "cwd": "/path/to/repo",
+        "OPENGREP_BIN": "/path/to/opengrep",
+        "SEMGREP_RULES_PATH": "/path/to/semgrep-rules",
         "SCAN_WEBHOOK_URL": "http://127.0.0.1:8080/scan/ingest",
         "SCAN_INGEST_TOKEN": "your_token_if_needed"
       }
@@ -31,4 +31,3 @@
 
 ## 提交提示
 - 建议提交：`docs(cli): add MCP config example with include-git-changes`。
-

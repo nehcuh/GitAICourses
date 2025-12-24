@@ -1,7 +1,5 @@
 use crate::graph::SourceEdge;
-use crate::graph::discovery::{
-    AutoDiscoveryGuardrails, DirCount, DiscoverySummary, IGNORED_DIRS, LangCount,
-};
+use crate::graph::discovery::{AutoDiscoveryGuardrails, DirCount, DiscoverySummary, LangCount};
 use crate::graph::queries::read_query;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -697,7 +695,7 @@ fn should_ignore_dir(path: &Path) -> bool {
     }
     path.file_name()
         .and_then(|n| n.to_str())
-        .map(|name| IGNORED_DIRS.contains(&name) || name.starts_with('.'))
+        .map(|name| crate::config::is_ignored_dir(name) || name.starts_with('.'))
         .unwrap_or(false)
 }
 
@@ -723,7 +721,10 @@ impl RustDiscoveryStats {
             limit,
             truncated: false,
             truncated_reason: None,
-            ignored_dirs: IGNORED_DIRS.iter().map(|s| s.to_string()).collect(),
+            ignored_dirs: crate::config::DEFAULT_IGNORED_DIRS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             language_counts: HashMap::new(),
             dir_counts: HashMap::new(),
             guardrails,

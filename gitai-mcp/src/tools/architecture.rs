@@ -366,6 +366,16 @@ impl Tool for ArchitectureTool {
         }
         let include_git_default = self.include_git_changes_default;
 
+        // Pre-calculate git changes asynchronously if needed
+        let mut git_changes_opt = None;
+        let targets_empty = req.changed_files.as_ref().map_or(true, |v| v.is_empty());
+        let include_git = req.include_git_changes.unwrap_or(include_git_default);
+        if targets_empty && req.auto.unwrap_or(false) && include_git {
+            git_changes_opt = discover_git_changes(req.root.as_deref().unwrap_or("."))
+                .await
+                .ok();
+        }
+
         let (summary, payload) = tokio::task::spawn_blocking(move || {
             let mut req = req;
             let granularity = req.granularity.take().unwrap_or_else(|| "file".to_string());
@@ -424,8 +434,7 @@ impl Tool for ArchitectureTool {
                     }
                 } else {
                     let mut engine = DiscoveryEngine::new(limit, guardrails);
-                    engine.register_parser(Arc::new(BasicRegexParser::new()));
-                    // Use AstParser for supported languages (rs, py) for higher precision
+                    // Use AstParser for all supported languages
                     engine.register_parser(Arc::new(AstParser::new()));
 
                     let discovery = engine.discover(root);
@@ -445,7 +454,7 @@ impl Tool for ArchitectureTool {
             let include_git = req.include_git_changes.unwrap_or(include_git_default);
             let mut used_git_changes = false;
             if targets.is_empty() && req.auto.unwrap_or(false) && include_git {
-                targets = discover_git_changes(req.root.as_deref().unwrap_or("."));
+                targets = git_changes_opt.unwrap_or_default();
                 used_git_changes = !targets.is_empty();
             }
             targets.push(req.target.clone());
@@ -719,6 +728,15 @@ impl Tool for ArchitectureGraphTool {
         }
         let include_git_default = self.include_git_changes_default;
 
+        // Pre-calculate git changes asynchronously if needed
+        let mut git_changes_opt = None;
+        let include_git = req.include_git_changes.unwrap_or(include_git_default);
+        if include_git {
+            git_changes_opt = discover_git_changes(req.root.as_deref().unwrap_or("."))
+                .await
+                .ok();
+        }
+
         let (summary, payload) = tokio::task::spawn_blocking(move || {
             let mut req = req;
             let granularity = req.granularity.take().unwrap_or_else(|| "file".to_string());
@@ -785,11 +803,13 @@ impl Tool for ArchitectureGraphTool {
                             graph.add_edge(&f.file, dep);
                         }
                     }
-                    if req.include_git_changes.unwrap_or(include_git_default) {
-                        for ch in discover_git_changes(root) {
+                if req.include_git_changes.unwrap_or(include_git_default) {
+                    if let Some(changes) = git_changes_opt {
+                        for ch in changes {
                             graph.add_edge("git-changed", ch);
                         }
                     }
+                }
                 }
             }
 

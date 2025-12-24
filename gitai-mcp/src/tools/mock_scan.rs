@@ -1,14 +1,11 @@
-//! scan_opengrep tool: returns vulnerabilities via available scanners (Opengrep + native + mock).
+//! scan_opengrep tool: returns vulnerabilities via unified scan pipeline.
 
 use async_trait::async_trait;
-use gitai_scanner::{
-    GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, Severity, Vulnerability,
-    native::NativeScanner,
-};
-use reqwest::Client;
+use gitai_core::Severity;
+use gitai_scanner::{PipelineConfig, RemoteScanMode, ScanInputs, Vulnerability, scan_pipeline};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use crate::{
@@ -45,7 +42,7 @@ impl Default for MockScanTool {
 #[async_trait]
 impl Tool for MockScanTool {
     fn info(&self) -> ToolInfo {
-        let mut properties = HashMap::new();
+        let mut properties = std::collections::HashMap::new();
         properties.insert(
             "code".to_string(),
             json!({
@@ -73,7 +70,7 @@ impl Tool for MockScanTool {
 
         ToolInfo::new(
             "scan_opengrep",
-            "Returns vulnerabilities via available scanners (Opengrep if configured, Native/Tree-sitter, Mock keywords).",
+            "Returns vulnerabilities via unified scan pipeline (Opengrep if configured, Native/Tree-sitter, Mock keywords). Now outputs ScanEnvelopeV1 for consistency across CLI/MCP/Web.",
             input_schema,
         )
     }
@@ -85,46 +82,56 @@ impl Tool for MockScanTool {
 
         let scan_file = req.scan_file.unwrap_or(false);
         let code = req.code.unwrap_or_default();
+
+        // 准备输入
         let inputs = prepare_inputs(code, req.path, scan_file)?;
 
+        // 推断 .gitaiignore root
         let ignore_root = infer_ignore_root();
-        let ignore = ignore_root
-            .as_deref()
-            .and_then(|root| GitAiIgnore::load_from_root(root).ok().flatten());
-        let gitaiignore_warnings = ignore
-            .as_ref()
-            .map(|l| l.warnings.clone())
-            .unwrap_or_default();
-        let ignore_rules = ignore.as_ref().map(|l| l.ignore.clone());
-        let ignore_root_for_match = ignore_root.clone();
 
-        let (findings, suppressed_count) = tokio::task::spawn_blocking(move || {
-            let findings = scan_inputs(inputs);
-            if let Some(ignore) = ignore_rules {
-                let filtered = ignore.apply(findings, ignore_root_for_match.as_deref());
-                return (filtered.findings, filtered.suppressed.len());
-            }
-            (findings, 0usize)
-        })
-        .await
-        .map_err(|e| McpError::InternalError(e.to_string()))?;
+        // 构造 Pipeline 配置
+        let config = PipelineConfig {
+            remote_mode: RemoteScanMode::Auto,
+            remote_client: None, // Pipeline 会尝试从环境变量创建
+            ignore_root,
+        };
 
-        let files: Vec<String> = findings
+        // 执行统一扫描 Pipeline
+        let pipeline_result = scan_pipeline(inputs, config)
+            .await
+            .map_err(|e| McpError::InternalError(e.to_string()))?;
+
+        let envelope = pipeline_result.envelope;
+
+        // 格式化输出
+        let files: Vec<String> = envelope
+            .findings
             .iter()
             .map(|f| f.location.file.clone())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let summary_text =
-            format_scan_summary(&files, &findings, suppressed_count, &gitaiignore_warnings);
-        let json_text =
-            serde_json::to_string_pretty(&findings).unwrap_or_else(|_| "[]".to_string());
 
+        let summary_text = format_scan_summary(
+            &files,
+            &envelope.findings,
+            envelope.suppressed.len(),
+            &envelope.warnings,
+            &envelope.engine,
+        );
+
+        let json_text =
+            serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "[]".to_string());
+
+        // Webhook 推送（如果配置）
         if let Ok(url) = std::env::var("SCAN_WEBHOOK_URL") {
+            let webhook_findings = envelope.findings.clone();
             let token = std::env::var("SCAN_INGEST_TOKEN").ok();
             tokio::spawn(async move {
-                let client = Client::new();
-                let mut req = client.post(url).json(&json!({ "findings": findings }));
+                let client = reqwest::Client::new();
+                let mut req = client
+                    .post(url)
+                    .json(&json!({ "findings": webhook_findings }));
                 if let Some(token) = token {
                     req = req.bearer_auth(token);
                 }
@@ -139,27 +146,15 @@ impl Tool for MockScanTool {
     }
 }
 
-fn fallback_error(err: ScannerError, path: &str) -> Vulnerability {
-    Vulnerability {
-        id: "SCAN_FALLBACK".to_string(),
-        severity: Severity::Low,
-        title: "Opengrep unavailable, used mock rules".to_string(),
-        description: format!("{}", err),
-        remediation: "Set OPENGREP_BIN to a Semgrep-compatible opengrep/semgrep binary (supports `--config` + `--json`) and set SEMGREP_RULES_PATH to semgrep-rules. Note: `cargo install opengrep` installs a different grep-like tool and is not compatible."
-            .to_string(),
-        location: gitai_scanner::Location { file: path.to_string(), line: 1 },
-    }
-}
-
 fn prepare_inputs(
     code: String,
     path: Option<String>,
     scan_file: bool,
-) -> Result<Vec<(String, String)>> {
-    let mut inputs = Vec::new();
+) -> crate::error::Result<ScanInputs> {
     let code_trimmed = code.trim().to_string();
     let path = path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
 
+    // 优先扫描 code snippet
     if !code_trimmed.is_empty() || !scan_file {
         if code_trimmed.is_empty() {
             return Err(McpError::InvalidParams(
@@ -167,42 +162,49 @@ fn prepare_inputs(
             ));
         }
         let scan_path = path.unwrap_or_else(|| "snippet.rs".to_string());
-        inputs.push((scan_path, code_trimmed));
-        return Ok(inputs);
+        return Ok(ScanInputs::Snippet { code: code_trimmed, path: scan_path });
     }
 
+    // 扫描文件
     let Some(path_str) = path else {
         return Err(McpError::InvalidParams(
             "when scan_file is true and code is empty, path must point to file/dir".to_string(),
         ));
     };
+
     let path_buf = std::path::PathBuf::from(&path_str);
     if !path_buf.exists() {
         return Err(McpError::InvalidParams(format!("path does not exist: {path_str}")));
     }
+
+    // 单个文件
     if path_buf.is_file() {
         let content = std::fs::read_to_string(&path_buf)
             .map_err(|e| McpError::InvalidParams(format!("failed to read file: {e}")))?;
         if content.trim().is_empty() {
             return Err(McpError::InvalidParams("file is empty".to_string()));
         }
-        inputs.push((path_str, content));
-        return Ok(inputs);
+        return Ok(ScanInputs::Snippet { code: content, path: path_str });
     }
 
-    // directory scan
+    // 目录扫描：收集所有源文件
+    let mut inputs = Vec::new();
     let mut queue = vec![path_buf.clone()];
     let mut count = 0usize;
+
     while let Some(dir) = queue.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
             Err(_) => continue,
         };
+
         for entry in entries.flatten() {
             if count >= MAX_SCAN_FILES {
                 break;
             }
+
             let path = entry.path();
+
             if path.is_dir() {
                 if should_ignore_dir(&path) {
                     continue;
@@ -210,23 +212,29 @@ fn prepare_inputs(
                 queue.push(path);
                 continue;
             }
+
             if !is_allowed_source(&path) {
                 continue;
             }
+
             let meta = match std::fs::metadata(&path) {
                 Ok(m) => m,
                 Err(_) => continue,
             };
+
             if meta.len() > MAX_FILE_BYTES {
                 continue;
             }
+
             let content = match std::fs::read_to_string(&path) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
+
             if content.trim().is_empty() {
                 continue;
             }
+
             let rel = path.to_string_lossy().replace('\\', "/");
             inputs.push((rel, content));
             count += 1;
@@ -236,47 +244,18 @@ fn prepare_inputs(
     if inputs.is_empty() {
         return Err(McpError::InvalidParams("no readable source files found in path".to_string()));
     }
-    Ok(inputs)
+
+    Ok(ScanInputs::Files(inputs))
 }
 
-fn scan_inputs(inputs: Vec<(String, String)>) -> Vec<Vulnerability> {
-    let mut findings = Vec::new();
-    let fallback_path = inputs
-        .first()
-        .map(|(p, _)| p.clone())
-        .unwrap_or_else(|| "scan".to_string());
-
-    let (opengrep, opengrep_err) = match OpengrepScanner::from_env() {
-        Ok(s) => (Some(s), None),
-        Err(err) => (None, Some(err)),
-    };
-
-    let native = NativeScanner::new();
-
-    if let Some(err) = opengrep_err {
-        findings.push(fallback_error(err, &fallback_path));
-    }
-
-    for (path, code) in inputs {
-        let path_buf = std::path::PathBuf::from(&path);
-
-        // 1. Native Scanner (Tree-sitter) - Always run as it's fast
-        findings.extend(native.scan_file(&path_buf, &code));
-
-        // 2. Mock Scanner (Keywords) - Always run as it catches secrets/TODOs
-        findings.extend(MockScanner::scan_snippet(&code, Some(&path)));
-
-        // 3. Opengrep (External) - Run if available
-        if let Some(scanner) = &opengrep {
-            match scanner.scan_snippet(&code, &path) {
-                Ok(mut v) => findings.append(&mut v),
-                Err(err) => {
-                    findings.push(fallback_error(err, &path));
-                }
-            }
+fn infer_ignore_root() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("GITAI_ROOT") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
         }
     }
-    findings
+    std::env::current_dir().ok()
 }
 
 fn is_allowed_source(path: &std::path::Path) -> bool {
@@ -300,42 +279,14 @@ fn should_ignore_dir(path: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-fn infer_ignore_root() -> Option<PathBuf> {
-    if let Ok(v) = std::env::var("GITAI_ROOT") {
-        let v = v.trim().to_string();
-        if !v.is_empty() {
-            return Some(PathBuf::from(v));
-        }
-    }
-    std::env::current_dir().ok()
-}
-
 fn format_scan_summary(
     files: &[String],
     findings: &[Vulnerability],
     suppressed: usize,
     gitaiignore_warnings: &[String],
+    engine_label: &str,
 ) -> String {
-    let mut critical = 0usize;
-    let mut high = 0usize;
-    let mut medium = 0usize;
-    let mut low = 0usize;
-    let mut used_fallback = false;
-
-    for f in findings {
-        if f.id == "SCAN_FALLBACK" {
-            used_fallback = true;
-        }
-        match f.severity {
-            Severity::Critical => critical += 1,
-            Severity::High => high += 1,
-            Severity::Medium => medium += 1,
-            Severity::Low => low += 1,
-        }
-    }
-
     let total = findings.len();
-    let engine = if used_fallback { "native+mock（fallback）" } else { "opengrep+native+mock" };
     let file_label = if files.len() == 1 {
         files.first().cloned().unwrap_or_default()
     } else {
@@ -345,13 +296,31 @@ fn format_scan_summary(
     let mut lines = Vec::new();
     lines.push("扫描结果（scan_opengrep）".to_string());
     lines.push(format!("路径: {file_label}"));
-    lines.push(format!("引擎: {engine}"));
+    lines.push(format!("引擎: {engine_label}"));
+
+    // 统计各严重级别的数量
+    let mut critical = 0;
+    let mut high = 0;
+    let mut medium = 0;
+    let mut low = 0;
+
+    for f in findings {
+        match f.severity {
+            Severity::Critical => critical += 1,
+            Severity::High => high += 1,
+            Severity::Medium => medium += 1,
+            Severity::Low => low += 1,
+        }
+    }
+
     lines.push(format!(
-        "发现: {total}（Critical {critical} / High {high} / Medium {medium} / Low {low}）"
+        "发现: {total}（Critical {critical} / High {high} / Medium {medium} / Low {low}）",
     ));
+
     if suppressed > 0 {
         lines.push(format!("忽略: {suppressed}（.gitaiignore）"));
     }
+
     if !gitaiignore_warnings.is_empty() {
         lines.push("gitaiignore warnings:".to_string());
         for w in gitaiignore_warnings.iter().take(3) {
@@ -368,7 +337,7 @@ fn format_scan_summary(
     }
 
     lines.push(String::new());
-    lines.push("明细（按严重度排序，最多展示 20 条）:".to_string());
+    lines.push("明细（按严重度排序，最多展示 20 条）：".to_string());
 
     let mut idx: Vec<usize> = (0..findings.len()).collect();
     idx.sort_by_key(|&i| {
@@ -400,6 +369,7 @@ fn format_scan_summary(
         lines.push("原始 JSON 已作为第二段输出。".to_string());
     }
 
+    let used_fallback = findings.iter().any(|f| f.id == "SCAN_FALLBACK");
     if used_fallback {
         lines.push(String::new());
         lines.push("提示: 当前未启用 opengrep 真实扫描。".to_string());

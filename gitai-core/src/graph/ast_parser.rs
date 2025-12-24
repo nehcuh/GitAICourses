@@ -1,4 +1,6 @@
-use crate::graph::parser::{LanguageParser, resolve_py_module, resolve_to_file};
+use crate::graph::parser::{
+    LanguageParser, resolve_py_module, resolve_relative_js, resolve_to_file,
+};
 use crate::graph::queries::read_query;
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,9 +17,8 @@ impl AstParser {
 
 impl LanguageParser for AstParser {
     fn extensions(&self) -> &[&str] {
-        // Keep this list conservative: only enable AST parsing for languages where our queries
-        // currently produce stable, file-resolvable dependencies.
-        &["rs", "c", "h", "cpp", "hpp", "go"]
+        // Enable AST parsing for all supported languages.
+        &["rs", "c", "h", "cpp", "hpp", "go", "py", "java", "js", "jsx", "ts", "tsx"]
     }
 
     fn parse_imports(
@@ -35,7 +36,7 @@ impl LanguageParser for AstParser {
             "cpp" | "hpp" => parse_cpp(content, root, known_files),
             "go" => parse_go(content, root, known_files),
             "java" => parse_java(content, root, known_files),
-            "ts" | "tsx" => parse_typescript(content, root, file_path, known_files),
+            "ts" | "tsx" | "js" | "jsx" => parse_typescript(content, root, file_path, known_files),
             _ => Vec::new(),
         }
     }
@@ -89,6 +90,31 @@ fn parse_rust(content: &str, root: &Path, known_files: &HashSet<String>) -> Vec<
             } else {
                 imports.push(mod_path.to_string());
             }
+        }
+    }
+
+    // tree-sitter queries above capture `use` imports; module declarations (`mod foo;`) are also a
+    // file-level dependency edge for our import graph.
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("mod ")
+            .or_else(|| trimmed.strip_prefix("pub mod "))
+        else {
+            continue;
+        };
+        if !trimmed.ends_with(';') {
+            continue;
+        }
+        let name = rest.trim().trim_end_matches(';').trim();
+        let name = name.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(resolved) = resolve_to_file(name, root, known_files) {
+            imports.push(resolved);
+        } else {
+            imports.push(name.to_string());
         }
     }
     imports
@@ -170,6 +196,34 @@ mod tests {
         let imports = parser.parse_imports(&root, &PathBuf::from("src/main.py"), content, &known);
 
         assert!(imports.contains(&"src/utils.py".to_string()));
+    }
+
+    #[test]
+    fn test_ast_parser_typescript_resolves_relative_imports() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".gitai/queries/typescript")).unwrap();
+        std::fs::write(
+            root.join(".gitai/queries/typescript/imports.scm"),
+            r#"
+(import_statement
+    source: (string) @import)
+"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/util.ts"), "export const util = 1;").unwrap();
+
+        let content = r#"import util from "./util";"#;
+
+        let mut known = HashSet::new();
+        known.insert("src/util.ts".to_string());
+
+        let parser = AstParser::new();
+        let imports = parser.parse_imports(&root, &PathBuf::from("src/index.ts"), content, &known);
+
+        assert!(imports.contains(&"src/util.ts".to_string()));
     }
 }
 
@@ -334,12 +388,18 @@ fn parse_java(content: &str, root: &Path, _known_files: &HashSet<String>) -> Vec
 fn parse_typescript(
     content: &str,
     root: &Path,
-    _file_path: &Path,
-    _known_files: &HashSet<String>,
+    file_path: &Path,
+    known_files: &HashSet<String>,
 ) -> Vec<String> {
+    let is_tsx = file_path.extension().and_then(|e| e.to_str()) == Some("tsx");
+    let lang = if is_tsx {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    } else {
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+    };
     let mut parser = Parser::new();
     parser
-        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .set_language(&lang)
         .expect("Error loading TS grammar");
 
     let tree = parser.parse(content, None).unwrap();
@@ -350,12 +410,12 @@ fn parse_typescript(
     "#;
     let query_str = load_query(root, "typescript", default_query);
 
-    let query = Query::new(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), &query_str)
-        .expect("Invalid TS query");
+    let query = Query::new(&lang, &query_str).expect("Invalid TS query");
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, tree.root_node(), content.as_bytes());
 
     let mut imports = Vec::new();
+    let parent = file_path.parent().unwrap_or_else(|| Path::new(""));
 
     while let Some(m) = matches.next() {
         for capture in m.captures {
@@ -364,10 +424,11 @@ fn parse_typescript(
 
             // Try to resolve relative paths
             if clean.starts_with('.') {
-                // Re-use logic from parser.rs logic if possible, or implement simple resolution
-                // For now, simple normalization
-                imports.push(clean.to_string());
-                // TODO: Use resolve_relative_js logic if we want full resolution
+                if let Some(resolved) = resolve_relative_js(clean, parent, root, known_files) {
+                    imports.push(resolved);
+                } else {
+                    imports.push(clean.to_string());
+                }
             } else {
                 imports.push(clean.to_string());
             }

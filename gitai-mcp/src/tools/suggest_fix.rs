@@ -152,8 +152,8 @@ impl Tool for SuggestFixTool {
 
             let mut engine = DiscoveryEngine::new(1000, AutoDiscoveryGuardrails::default());
             // Register parsers
-            engine.register_parser(Arc::new(AstParser::new()));
             engine.register_parser(Arc::new(BasicRegexParser::new()));
+            engine.register_parser(Arc::new(AstParser::new()));
 
             let result = engine.discover(root.to_str().unwrap_or("."));
             let mut graph = SourceGraph::new();
@@ -257,12 +257,20 @@ impl Tool for SuggestFixTool {
 fn read_snippet(path_str: &str, line: u32) -> Option<String> {
     let path = Path::new(path_str);
     if !path.exists() {
+        tracing::warn!("read_snippet: file not found: {:?}", path);
         return None;
     }
-    let content = fs::read_to_string(path).ok()?;
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("read_snippet: error reading file {:?}: {}", path, e);
+            return None;
+        }
+    };
     let lines: Vec<&str> = content.lines().collect();
     let total_lines = lines.len();
     if total_lines == 0 {
+        tracing::warn!("read_snippet: empty file: {:?}", path);
         return None;
     }
 
@@ -272,6 +280,13 @@ fn read_snippet(path_str: &str, line: u32) -> Option<String> {
     let end = (target_idx + 20).min(total_lines);
 
     if start >= end {
+        tracing::warn!(
+            "read_snippet: range error {:?} line={} start={} end={}",
+            path,
+            line,
+            start,
+            end
+        );
         return None;
     }
 

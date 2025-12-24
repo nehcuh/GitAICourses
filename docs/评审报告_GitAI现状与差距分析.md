@@ -1,7 +1,7 @@
 # GitAI 项目评审报告：现状、差距与建议（v0.1）
 
 > 评审时间：2025-12-18  
-> 更新：2025-12-19（跟随仓库实现进展同步）  
+> 更新：2025-12-22（跟随仓库实现进展同步）  
 > 评审范围：本仓库当前工作区代码与文档（以 `docs/GitAI项目说明.md` 为“唯一事实来源”）  
 > 评审目标：判断项目是否达到设想效果；明确缺失点与优先级；给出可落地的改进方向
 
@@ -63,18 +63,18 @@
 | MCP Core | FR-1.4 | 错误标准化映射 JSON-RPC | Partial | 大体具备，但需系统化（错误码、上下文、可观测性） |
 | Scanner | FR-2.1 | Diff/片段毫秒级扫描（opengrep） | Done | opengrep 可用时走真实扫描；不可用回退 mock |
 | Scanner | FR-2.2 | 异步全项目扫描 + 内存缓存 | Partial | MCP 支持目录扫描；但“全量异步任务 + 缓存/分页”未形成产品化闭环 |
-| Scanner | FR-2.3 | 远程 SAST 兜底（可配置） | Missing | 目前无“远程扫描服务”路径 |
+| Scanner | FR-2.3 | 远程 SAST 兜底（可配置） | Done | 支持 `GITAI_REMOTE_SAST_URL` 远程兜底；提供 `gitai-devtools serve-sast` mock 服务 |
 | Scanner | FR-2.4 | `.gitaiignore` 误报管理 | Done | 支持按 `id/path/severity` 忽略，并在 guard 报告中可解释原因 |
 | Arch | FR-3.1 | tree-sitter 多语言 AST 解析 | Missing | 依赖已声明，但未形成 AST/语义解析落地 |
 | Arch | FR-3.2 | Function/Class 级图谱（Call/Inherit） | Missing | 目前更接近“文件/模块 import 依赖图” |
 | Arch | FR-3.3 | 增量更新（只更新变更文件） | Missing | 目前按请求重建/重扫 |
 | Arch | FR-3.4 | 影响分析（上下游链路） | Partial | 已实现“传递依赖闭包影响”，但粒度与语义不达标 |
 | Req | FR-4.1 | 解析 Story ID（DEV-123） | Missing | 未落地 |
-| Req | FR-4.2 | 模拟连接 DevOps 拉验收标准 | Missing | `gitai-devtools` 目前是占位 |
+| Req | FR-4.2 | 模拟连接 DevOps 拉验收标准 | Missing | `gitai-devtools` 已提供 mock SAST；DevOps Story/AC provider 仍未实现 |
 | Req | FR-4.3 | Prompt 模板注入验收标准 | Done | MCP prompts 已落地（`requirements_alignment`/`secure_fix`）可注入验收标准 |
 | Web | FR-5.1 | Web Server + React/Vue 前端 | Partial | Web Server 有；前端为内嵌 HTML（非 Vue/React 工程） |
 | Web | FR-5.2 | D3/Cytoscape 拓扑图 | Missing | 目前为 Mermaid 手动渲染 |
-| Web | FR-5.3 | WebSocket 高亮变更与波及 | Missing | 当前主要是 SSE，且缺“变更节点/波及范围”的事件模型 |
+| Web | FR-5.3 | WebSocket 高亮变更与波及 | Partial | 当前主要是 SSE；Guard Dashboard 已展示 changed/affected/findings/decision，WebSocket 未实现 |
 
 ## 4. 关键问题（从“Agent 视角”看为什么没达成设想）
 
@@ -95,16 +95,17 @@ PRD 描述的是“提交前拦截并扫描”，本质需要一个**可被调�
 
 ### P0：架构引擎与 PRD 的语义要求差距大
 
-PRD 需要 tree-sitter AST、Function/Class 级图谱、增量更新；当前实现更偏“import 依赖”。
+PRD 需要 tree-sitter AST、Function/Class 级图谱、增量更新；目前已补齐 **Rust symbol graph v1**
+与增量缓存（只重解析变更文件），但多语言语义图谱与更丰富的架构规则仍有差距。
 
 ### P1：文档承诺与实现不一致，影响可信度与协作成本
 
-README/PRD/PROJECT_BRIEF 写到 Vue/WebSocket/tree-sitter/需求对齐/分层违规检测，但代码主要是 SSE + 依赖图 + 占位 devtools。
-这会让后续开发出现“到底按哪份算”的摩擦，并让外部使用者预期落空。
+README/PROJECT_BRIEF 已与当前实现对齐（内嵌 Dashboard + SSE，远程 SAST mock 等）；PRD 中的 Vue/WebSocket
+等更偏长期目标，建议保持“目标/实现”分层描述，避免外部预期落空。
 
 ### P1：Web API 与 Dashboard JS 存在契约不一致风险
 
-部分接口返回结构与前端使用字段不一致，容易出现“历史加载能打开但详情/过滤报错”的体验问题。
+`/scan/results` 与 Dashboard 字段已对齐，并补齐历史/过滤；后续重点是持续用集成测试防回归。
 
 ## 5. 建议结论（最小成本把项目推到“像一个 Agent”）
 

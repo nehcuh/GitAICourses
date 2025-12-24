@@ -1,5 +1,9 @@
 # 第03课 v2：原生安全扫描器（NativeScanner）
 
+**版本**: v2.0+
+**Commit**: `22637bd68ed5cc415f6d1d4029e6ef214c412157`
+**模块**: gitai-scanner (native)
+
 ## 背景
 v1 版本的扫描器完全依赖外部工具 `opengrep`。虽然功能强大，但也存在问题：
 - **部署依赖**：用户必须安装 Opengrep 二进制。

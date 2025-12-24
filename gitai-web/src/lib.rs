@@ -7,9 +7,16 @@ use axum::{
     routing::{Router, get, post},
 };
 use futures::{Stream, StreamExt};
-use gitai_core::{GuardReport, SourceEdge, SourceGraph};
+use gitai_core::{GuardReport, ScanEnvelopeV1, SourceEdge, SourceGraph};
 use gitai_mcp::{SuggestFixTool, Tool, ToolContent};
-use gitai_scanner::{GitAiIgnore, MockScanner, OpengrepScanner, Severity, Vulnerability};
+use gitai_scanner::{
+    GitAiIgnore, PipelineConfig, RemoteScanMode, ScanInputs, SuppressedFinding, Vulnerability,
+    scan_pipeline,
+};
+
+pub mod llm;
+use llm::LlmClient;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +52,7 @@ pub struct AppState {
     pub arch_rate_limit: Option<u64>,
     pub scan_timeout_ms: Option<u64>,
     pub arch_timeout_ms: Option<u64>,
+    pub llm_client: Option<LlmClient>,
 }
 
 #[derive(Serialize)]
@@ -152,7 +160,7 @@ async fn list_results(
     {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
     }
-    let findings = state.store.list().await;
+    let findings = state.store.latest_run_findings().await;
     let filtered = filter_findings(findings, &paging);
     let total = filtered.len();
     let items = paginate(filtered, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
@@ -260,7 +268,18 @@ async fn scan_suggest_fix(
         }
     };
 
-    (StatusCode::OK, Json(SuggestFixResponse { summary, payload })).into_response()
+    let mut ai_answer = None;
+    if let Some(client) = &state.llm_client {
+        // Extract prompt from payload
+        if let Some(prompt) = payload.get("prompt").and_then(|v| v.as_str()) {
+            match client.complete(prompt).await {
+                Ok(ans) => ai_answer = Some(ans),
+                Err(e) => warn!(error=%e, "llm completion failed"),
+            }
+        }
+    }
+
+    (StatusCode::OK, Json(SuggestFixResponse { summary, payload, ai_answer })).into_response()
 }
 
 #[derive(Default, Deserialize, Debug)]
@@ -309,6 +328,7 @@ struct SuggestFixRequest {
 struct SuggestFixResponse {
     summary: String,
     payload: Value,
+    ai_answer: Option<String>,
 }
 
 #[derive(Default, Deserialize, Debug)]
@@ -479,12 +499,25 @@ async fn submit_scan(
     let code = req.code;
 
     let store = state.store.clone();
-    let scan = tokio::task::spawn_blocking(move || scan_code(&code, &path)).await;
 
-    match scan {
-        Ok(findings) => {
-            store.append_with_source(findings.clone(), "submit").await;
-            (StatusCode::ACCEPTED, Json(findings)).into_response()
+    // 使用统一扫描 Pipeline
+    let inputs = ScanInputs::Snippet { code, path };
+    let config = PipelineConfig {
+        remote_mode: RemoteScanMode::Auto,
+        remote_client: None, // Pipeline 会尝试从环境变量创建
+        ignore_root: infer_ignore_root(),
+    };
+
+    match scan_pipeline(inputs, config).await {
+        Ok(pipeline_result) => {
+            let envelope = pipeline_result.envelope;
+
+            // 存储 findings
+            store
+                .append_with_source(envelope.findings.clone(), "submit")
+                .await;
+
+            (StatusCode::ACCEPTED, Json(envelope)).into_response()
         }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -508,8 +541,11 @@ async fn ingest_scan(
         }
     }
 
-    let findings = apply_gitaiignore(req.findings);
-    state.store.append_with_source(findings, "ingest").await;
+    let outcome = apply_gitaiignore(req.findings);
+    state
+        .store
+        .append_with_source(outcome.findings, "ingest")
+        .await;
     (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "ok" }))).into_response()
 }
 
@@ -531,50 +567,33 @@ async fn ingest_guard(
     (StatusCode::ACCEPTED, Json(json!({ "status": "ok" }))).into_response()
 }
 
-fn scan_code(code: &str, path: &str) -> Vec<Vulnerability> {
-    let findings =
-        match OpengrepScanner::from_env().and_then(|scanner| scanner.scan_snippet(code, path)) {
-            Ok(res) => res,
-            Err(err) => {
-                let mut res = MockScanner::scan_snippet(code, Some(path));
-                res.push(fallback_error(err, path));
-                res
-            }
-        };
-    apply_gitaiignore(findings)
+#[derive(Default)]
+struct IgnoreOutcome {
+    findings: Vec<Vulnerability>,
+    suppressed: Vec<SuppressedFinding>,
+    warnings: Vec<String>,
 }
 
-fn fallback_error(err: gitai_scanner::ScannerError, path: &str) -> Vulnerability {
-    Vulnerability {
-        id: "SCAN_FALLBACK".to_string(),
-        severity: Severity::Low,
-        title: "Opengrep unavailable, used mock rules".to_string(),
-        description: format!("{}", err),
-        remediation: "Set OPENGREP_BIN to a Semgrep-compatible opengrep/semgrep binary (supports `--config` + `--json`) and set SEMGREP_RULES_PATH to semgrep-rules. Note: `cargo install opengrep` installs a different grep-like tool and is not compatible."
-            .to_string(),
-        location: gitai_scanner::Location { file: path.to_string(), line: 1 },
-    }
-}
-
-fn apply_gitaiignore(findings: Vec<Vulnerability>) -> Vec<Vulnerability> {
+fn apply_gitaiignore(findings: Vec<Vulnerability>) -> IgnoreOutcome {
     let Some(root) = infer_ignore_root() else {
-        return findings;
+        return IgnoreOutcome { findings, ..Default::default() };
     };
     let load = match GitAiIgnore::load_from_root(&root) {
         Ok(v) => v,
         Err(err) => {
             warn!(%err, "failed to load .gitaiignore");
-            return findings;
+            return IgnoreOutcome { findings, ..Default::default() };
         }
     };
     let Some(load) = load else {
-        return findings;
+        return IgnoreOutcome { findings, ..Default::default() };
     };
-    for w in &load.warnings {
+    let mut warnings = load.warnings.clone();
+    for w in &warnings {
         warn!(warning = %w, "gitaiignore warning");
     }
     if load.ignore.is_empty() {
-        return findings;
+        return IgnoreOutcome { findings, warnings, ..Default::default() };
     }
 
     let filtered = load.ignore.apply(findings, Some(&root));
@@ -585,7 +604,7 @@ fn apply_gitaiignore(findings: Vec<Vulnerability>) -> Vec<Vulnerability> {
             "suppressed findings via .gitaiignore"
         );
     }
-    filtered.findings
+    IgnoreOutcome { findings: filtered.findings, suppressed: filtered.suppressed, warnings }
 }
 
 fn infer_ignore_root() -> Option<PathBuf> {
@@ -612,14 +631,33 @@ fn read_snippet(root: &Path, file: &str, line: u32, context_lines: usize) -> Opt
     if context_lines == 0 {
         return None;
     }
-    let root = root.canonicalize().ok()?;
+    let root = match root.canonicalize() {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("read_snippet: root canonicalize failed: {}", e);
+            return None;
+        }
+    };
     let file_path = PathBuf::from(file);
     let abs = if file_path.is_absolute() { file_path } else { root.join(file_path) };
-    let abs = abs.canonicalize().ok()?;
+    let abs = match abs.canonicalize() {
+        Ok(a) => a,
+        Err(e) => {
+            warn!("read_snippet: file canonicalize failed: {:?} ({})", abs, e);
+            return None;
+        }
+    };
     if !abs.starts_with(&root) {
+        warn!("read_snippet: security check failed: {:?} not in {:?}", abs, root);
         return None;
     }
-    let src = std::fs::read_to_string(&abs).ok()?;
+    let src = match std::fs::read_to_string(&abs) {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("read_snippet: read failed: {:?} ({})", abs, e);
+            return None;
+        }
+    };
     let start = line.saturating_sub(context_lines as u32);
     let end = line.saturating_add(context_lines as u32);
     let mut buf = String::new();
@@ -1036,11 +1074,13 @@ impl ScanStore {
         };
 
         let mut to_persist: Vec<ScanFindingRecord> = Vec::with_capacity(findings.len());
+        let mut latest_run_snapshot: Vec<Vulnerability> = Vec::with_capacity(findings.len());
         {
             let mut guard = self.inner.lock().await;
             for (idx, finding) in findings.into_iter().enumerate() {
                 let record =
                     ScanFindingRecord { scan_id: scan_id.clone(), ts_ms, seq: idx as u32, finding };
+                latest_run_snapshot.push(record.finding.clone());
                 to_persist.push(record.clone());
                 guard.push_back(record);
             }
@@ -1049,9 +1089,10 @@ impl ScanStore {
             while guard.len() > MAX_ITEMS {
                 guard.pop_front();
             }
-            let snapshot: Vec<Vulnerability> = guard.iter().map(|r| r.finding.clone()).collect();
-            let _ = self.watch.send(snapshot);
         }
+
+        // SSE: 只推送最新一次 scan run 的结果，避免旧结果长期“粘住”在 latest 视图里。
+        let _ = self.watch.send(latest_run_snapshot);
 
         {
             let mut guard = self.runs.lock().await;
@@ -1102,6 +1143,22 @@ impl ScanStore {
         }
 
         out
+    }
+
+    pub async fn latest_run_findings(&self) -> Vec<Vulnerability> {
+        let runs = self.list_runs().await;
+        let Some(latest) = runs.first() else {
+            return Vec::new();
+        };
+
+        let mut records: Vec<ScanFindingRecord> = self
+            .list_history()
+            .await
+            .into_iter()
+            .filter(|r| r.scan_id == latest.scan_id)
+            .collect();
+        records.sort_by(|a, b| a.seq.cmp(&b.seq));
+        records.into_iter().map(|r| r.finding).collect()
     }
 
     async fn list_history(&self) -> Vec<ScanFindingRecord> {
@@ -1491,6 +1548,21 @@ async fn guard_dashboard() -> Html<&'static str> {
     .card:hover { border-color: rgba(167,139,250,0.5); }
     .title { display:flex; justify-content:space-between; gap:10px; }
     .tag { padding:3px 8px; border-radius:999px; font-size:12px; background:rgba(148,163,184,0.14); color:var(--text); }
+    .kpi { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+    .status { padding:6px 12px; border-radius:999px; font-size:12px; font-weight:900; letter-spacing:0.4px; text-transform:uppercase; }
+    .status.allow { background:rgba(34,197,94,0.14); color:#22c55e; }
+    .status.warn { background:rgba(245,158,11,0.14); color:#f59e0b; }
+    .status.block { background:rgba(239,68,68,0.14); color:#ef4444; }
+    .section { margin-top:12px; }
+    .chips { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
+    .chip { padding:4px 8px; border-radius:999px; font-size:12px; border:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.03); color:var(--text); }
+    .finding { margin-top:8px; padding:10px; border-radius:12px; border:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.03); }
+    .finding .meta { display:flex; gap:8px; align-items:center; flex-wrap:wrap; color:var(--muted); font-size:12px; margin-bottom:4px; }
+    .sev { padding:3px 8px; border-radius:999px; font-size:12px; font-weight:800; }
+    .sev.critical { background:rgba(239,68,68,0.14); color:#ef4444; }
+    .sev.high { background:rgba(239,68,68,0.10); color:#f87171; }
+    .sev.medium { background:rgba(245,158,11,0.12); color:#f59e0b; }
+    .sev.low { background:rgba(34,197,94,0.12); color:#22c55e; }
     pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.5; color:#cbd5e1; }
     #toast { position:fixed; bottom:18px; right:18px; background:rgba(17,24,39,0.92); border:1px solid rgba(255,255,255,0.08); padding:10px 12px; border-radius:12px; opacity:0; transition:opacity 0.2s ease; }
     #toast.show { opacity:1; }
@@ -1511,7 +1583,9 @@ async fn guard_dashboard() -> Html<&'static str> {
       <div id="list" class="list"></div>
     </section>
     <section class="panel">
-      <div class="muted" style="margin-bottom:10px;">Selected report (JSON)</div>
+      <div class="muted" style="margin-bottom:10px;">Summary</div>
+      <div id="summary"></div>
+      <div class="muted" style="margin:14px 0 10px;">Raw JSON</div>
       <pre id="detail">No report yet.</pre>
     </section>
   </main>
@@ -1520,6 +1594,7 @@ async fn guard_dashboard() -> Html<&'static str> {
     const authEl = document.getElementById('auth');
     const listEl = document.getElementById('list');
     const detailEl = document.getElementById('detail');
+    const summaryEl = document.getElementById('summary');
     const toast = document.getElementById('toast');
     const reloadBtn = document.getElementById('reload');
 
@@ -1545,10 +1620,138 @@ async fn guard_dashboard() -> Html<&'static str> {
       setTimeout(() => toast.classList.remove('show'), 1600);
     }
 
+    function esc(s) {
+      return (s || '').toString()
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#39;');
+    }
+
+    function norm(s) {
+      return (s || '').toString().trim().toLowerCase();
+    }
+
+    function uniq(arr) {
+      const seen = new Set();
+      const out = [];
+      (arr || []).forEach(x => {
+        const v = (x || '').toString();
+        if (!v) return;
+        if (seen.has(v)) return;
+        seen.add(v);
+        out.push(v);
+      });
+      return out;
+    }
+
+    function collectAffected(report) {
+      const arch = report.architecture || {};
+      const payload = arch.payload || {};
+      const impacts = payload.impacts || [];
+      const upstream = [];
+      const downstream = [];
+      impacts.forEach(imp => {
+        (imp.upstream || []).forEach(x => upstream.push(x));
+        (imp.downstream || []).forEach(x => downstream.push(x));
+      });
+      const changed = new Set((report.changed_files || []).map(x => (x || '').toString()));
+      return {
+        upstream: uniq(upstream).filter(x => !changed.has(x)),
+        downstream: uniq(downstream).filter(x => !changed.has(x)),
+      };
+    }
+
+    function severityRank(sev) {
+      switch (norm(sev)) {
+        case 'critical': return 0;
+        case 'high': return 1;
+        case 'medium': return 2;
+        case 'low': return 3;
+        default: return 9;
+      }
+    }
+
+    function show(report) {
+      const decision = report.decision || {};
+      const scan = report.scan || {};
+      const status = norm(decision.status) || 'unknown';
+      const reason = decision.reason || '';
+      const changed = report.changed_files || [];
+      const scanned = report.scanned_files || [];
+      const affected = collectAffected(report);
+      const req = report.requirements || null;
+
+      const findings = (scan.findings || []).slice().sort((a, b) => {
+        const ar = severityRank(a.severity);
+        const br = severityRank(b.severity);
+        if (ar !== br) return ar - br;
+        const af = (a.location && a.location.file) || '';
+        const bf = (b.location && b.location.file) || '';
+        if (af !== bf) return af.localeCompare(bf);
+        const al = (a.location && a.location.line) || 0;
+        const bl = (b.location && b.location.line) || 0;
+        return al - bl;
+      });
+
+      const top = findings.slice(0, 8);
+      const statusClass = status === 'allow' ? 'allow' : (status === 'warn' ? 'warn' : (status === 'block' ? 'block' : ''));
+
+      summaryEl.innerHTML = `
+        <div class="kpi">
+          <span class="status ${statusClass}">${esc(status)}</span>
+          <span class="tag">fail_on=${esc(decision.fail_on || 'n/a')}</span>
+          <span class="tag">engine=${esc(scan.engine || 'n/a')}</span>
+          <span class="tag">${esc(fmtStats(scan.stats))}</span>
+        </div>
+        <div class="muted">${esc(reason)}</div>
+        ${req ? `<div class="section">
+          <div class="muted">Requirements</div>
+          <div class="chips">
+            <span class="chip">${esc(req.source || 'source')}</span>
+            <span class="chip">${esc(req.repo || '')}#${esc(req.number || '')}</span>
+            <span class="chip">${esc(req.title || '')}</span>
+          </div>
+        </div>` : ''}
+        <div class="section">
+          <div class="muted">Changed (${changed.length}) · Scanned (${scanned.length})</div>
+          <div class="chips">
+            ${changed.slice(0, 12).map(f => `<span class="chip">${esc(f)}</span>`).join('')}
+            ${changed.length > 12 ? `<span class="muted">+${changed.length - 12} more</span>` : ''}
+          </div>
+        </div>
+        <div class="section">
+          <div class="muted">Affected files · Upstream (${affected.upstream.length}) / Downstream (${affected.downstream.length})</div>
+          <div class="chips">
+            ${affected.upstream.slice(0, 6).map(f => `<span class="chip">${esc(f)}</span>`).join('')}
+            ${affected.downstream.slice(0, 6).map(f => `<span class="chip">${esc(f)}</span>`).join('')}
+            ${(affected.upstream.length + affected.downstream.length) > 12 ? `<span class="muted">+${(affected.upstream.length + affected.downstream.length) - 12} more</span>` : ''}
+          </div>
+        </div>
+        <div class="section">
+          <div class="muted">Top findings (${findings.length})</div>
+          ${top.map(f => {
+            const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+            const sev = norm(f.severity) || 'info';
+            return `<div class="finding">
+              <div class="meta"><span class="sev ${sev}">${esc(f.severity || sev)}</span><span>${esc(loc)}</span><span>${esc(f.id || '')}</span></div>
+              <div><strong>${esc(f.title || f.id || '')}</strong></div>
+              <div class="muted">${esc(f.description || '')}</div>
+            </div>`;
+          }).join('')}
+          ${findings.length > top.length ? `<div class="muted" style="margin-top:8px;">… ${findings.length - top.length} more findings in JSON</div>` : ''}
+        </div>
+      `;
+
+      detailEl.textContent = JSON.stringify(report, null, 2);
+    }
+
     function render(reports) {
       listEl.innerHTML = '';
       if (!reports || reports.length === 0) {
         listEl.innerHTML = '<div class="muted">No guard reports yet.</div>';
+        summaryEl.innerHTML = '';
         detailEl.textContent = 'No report yet.';
         return;
       }
@@ -1568,12 +1771,12 @@ async fn guard_dashboard() -> Html<&'static str> {
         card.appendChild(title);
         card.appendChild(meta);
         card.onclick = () => {
-          detailEl.textContent = JSON.stringify(r, null, 2);
+          show(r);
           ping('Selected');
         };
         listEl.appendChild(card);
         if (idx === 0) {
-          detailEl.textContent = JSON.stringify(r, null, 2);
+          show(r);
         }
       });
     }
@@ -1672,7 +1875,7 @@ async fn scan_dashboard() -> Html<&'static str> {
 		        <div class="filters">
 		          <input id="auth" placeholder="auth token (optional)" />
 		          <select id="view">
-		            <option value="latest">View: Latest (dedup)</option>
+		            <option value="latest">View: Latest run</option>
 		            <option value="history">View: History (by run)</option>
 		          </select>
 		          <select id="run" style="display:none; min-width:240px;"></select>
@@ -1742,7 +1945,7 @@ async fn scan_dashboard() -> Html<&'static str> {
 	      evtSource.onmessage = (e) => {
 	        if (viewEl.value !== 'latest') return;
 	        const data = JSON.parse(e.data || '[]');
-	        state.data = mergeByKey(state.data, data);
+	        state.data = data;
 	        applyFilters();
 	        ping('Updated results');
       };
@@ -1830,7 +2033,7 @@ async fn scan_dashboard() -> Html<&'static str> {
 		      }
 		      state.data = json.items || [];
 		      applyFilters();
-		      ping(mode === 'history' ? 'Loaded run history' : 'Loaded history');
+		      ping(mode === 'history' ? 'Loaded run history' : 'Loaded latest run');
 		    }
 
 	    function applyFilters() {
@@ -1922,11 +2125,15 @@ async fn scan_dashboard() -> Html<&'static str> {
 	          return;
 	        }
 	        const payload = json.payload || {};
-	        aiPromptEl.textContent = payload.prompt || '(missing prompt)';
+	        if (json.ai_answer) {
+	            aiPromptEl.textContent = "=== AI Generated Fix ===\n\n" + json.ai_answer + "\n\n=== Prompt Used ===\n" + (payload.prompt || '');
+	        } else {
+	            aiPromptEl.textContent = payload.prompt || '(missing prompt)';
+	        }
 	        const snips = payload.code_snippets || {};
 	        const keys = Object.keys(snips);
 	        snippetEl.textContent = keys.length ? (snips[keys[0]] || 'N/A') : 'N/A';
-	        ping('Generated');
+	        ping(json.ai_answer ? 'AI Answer Received' : 'Prompt Generated');
 	      } catch (e) {
 	        aiPromptEl.textContent = 'Error: ' + e;
 	        snippetEl.textContent = 'N/A';
@@ -2146,6 +2353,7 @@ mod tests {
             arch_rate_limit: None,
             scan_timeout_ms: None,
             arch_timeout_ms: None,
+            llm_client: None,
         };
         let app = router(state);
 

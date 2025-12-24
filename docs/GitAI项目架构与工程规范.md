@@ -105,7 +105,7 @@ LLM 可调用的原子能力列表：
    - 返回：Text（message）。
 
 2. `scan_opengrep(code?: String, path?: String, scan_file?: bool)`
-   - 行为：优先使用 opengrep/semgrep-rules 扫描；失败回退 mock 关键词规则（`TODO/FIXME/password/api_key/token/secret/AKIA...`）。
+   - 行为：优先使用 opengrep/semgrep-rules 扫描；失败时可选走远程 SAST（`GITAI_REMOTE_SAST_URL`），并始终叠加 native(Tree-sitter)+mock 关键词规则（`TODO/FIXME/password/api_key/token/secret/AKIA...`）。
    - 输入模式：
      - 片段扫描（默认）：`code` 非空，`path` 仅作定位标签。
      - 文件/目录扫描：`scan_file=true` 且 `code` 为空时，从 `path` 读取文件或递归目录（忽略隐藏/产物目录，限制文件数/大小）后扫描。

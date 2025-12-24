@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 # 本地 crate
 gitai-core = { path = "../gitai-core" }
+gitai-devtools = { path = "../gitai-devtools" }
 gitai-github = { path = "../gitai-github" }
 gitai-mcp = { path = "../gitai-mcp" }
 gitai-scanner = { path = "../gitai-scanner" }
@@ -17,6 +18,7 @@ gitai-web = { path = "../gitai-web" }
 
 # 异步运行时
 tokio.workspace = true
+async-trait.workspace = true
 
 # CLI
 clap.workspace = true
@@ -25,6 +27,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+dirs = "4.0"
 
 # HTTP 客户端（用于 Guard/Webhook）
 reqwest.workspace = true

@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 # 本地 crate
 gitai-core = { path = "../gitai-core" }
+gitai-devtools = { path = "../gitai-devtools" }
 gitai-github = { path = "../gitai-github" }
 gitai-scanner = { path = "../gitai-scanner" }
 

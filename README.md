@@ -41,7 +41,7 @@
 - 异步编程与并发（Tokio）
 - 图算法与依赖分析（Petgraph）
 - Web 开发（Axum + WebSocket）
-- 前端可视化（Vue 3 + TypeScript）
+- 前端可视化（内嵌 Dashboard（HTML/JS）+ SSE；Vue 3 + Vite 可选扩展）
 
 ## 🏗️ 架构设计
 
@@ -64,16 +64,16 @@ gitai-monorepo/
 - **语言**: Rust 2024 Edition
 - **异步运行时**: Tokio 1.x
 - **Web 框架**: Axum 0.8.x
-- **代码解析**: Tree-sitter
+- **代码解析**: Tree-sitter (AST 默认)
 - **图计算**: Petgraph
-- **前端**: Vue 3 + TypeScript + Vite
+- **前端**: 内嵌 HTML/JS Dashboard（SSE）；可扩展 Vue 3 + TypeScript + Vite
 
 ## 🚀 快速开始
 
 ### 前置要求
 
 - Rust 1.90+ (2024 Edition)
-- Node.js 18+ (前端开发)
+- Node.js 18+ (可选：独立前端开发)
 - Git 2.30+
 - Python 3.8+ (用于环境初始化脚本)
 
@@ -88,6 +88,8 @@ cd gitai
 # 这将自动配置 ~/.cache/gitai/ 下的扫描规则和 Tree-sitter 查询（也支持用 $GITAI_QUERIES_DIR 覆盖 queries 目录）
 # v3 Rust 语义图谱会读取 `queries/rust/symbols.scm` 与 `queries/rust/calls.scm`（优先查找项目根目录下 `.gitai/queries/`）
 python3 scripts/setup_env.py
+# 推荐方式：
+# cargo run -p gitai-cli -- setup
 
 # 3. 构建项目
 cargo build --release
@@ -103,12 +105,12 @@ cargo run -p gitai-cli -- mcp
 # {
 #   "mcpServers": {
 #     "gitai": {
-#       "command": "/Users/huchen/Projects/Exercise/GitAICourses/target/debug/gitai-cli",
+#       "command": "/path/to/repo/target/debug/gitai-cli",
 #       "args": ["mcp", "--include-git-changes"],
 #       "env": {
-#         "cwd": "/Users/huchen/Projects/Exercise/GitAICourses",
-#         "OPENGREP_BIN": "/Users/huchen/.cargo/bin/opengrep",
-#         "SEMGREP_RULES_PATH": "/Users/huchen/.cache/semgrep-rules",
+#         "cwd": "/path/to/repo",
+#         "OPENGREP_BIN": "/path/to/opengrep",
+#         "SEMGREP_RULES_PATH": "/path/to/semgrep-rules",
 #         "SCAN_WEBHOOK_URL": "http://127.0.0.1:8080/scan/ingest",
 #         "SCAN_INGEST_TOKEN": "your_token_if_needed"
 #       }
@@ -142,10 +144,17 @@ cargo run -p gitai-cli -- guard --github-check --github-issue "#123"
 # 详见：docs/使用_.gitaiignore误报管理.md
 
 # 启用真实扫描（需本地安装 opengrep/semgrep，并拉取 semgrep-rules）
-# export OPENGREP_BIN=/path/to/opengrep
-# export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/semgrep-rules
-# 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/semgrep-rules
+# export OPENGREP_BIN=/path/to/opengrep   # 支持 ~/$HOME，但部分启动器/JSON 配置不会自动展开，建议用绝对路径
+# export SEMGREP_RULES_PATH=/path/to/semgrep-rules   # 可缺省，默认读取 ~/.cache/gitai/semgrep-rules（也会探测 ~/.cache/semgrep-rules）
+# 示例：git clone https://github.com/semgrep/semgrep-rules ~/.cache/gitai/semgrep-rules
 # 推荐使用 scripts/setup_env.py 自动完成上述配置。
+# 远程兜底扫描（可选，opengrep 不可用/超时时）：
+# 1) 启动 mock 远程 SAST（一个终端）：
+#    cargo run -p gitai-devtools -- serve-sast --addr 127.0.0.1:9090 --token secret
+# 2) 配置 GitAI 使用远程兜底：
+#    export GITAI_REMOTE_SAST_URL=http://127.0.0.1:9090/sast/scan
+#    export GITAI_REMOTE_SAST_TOKEN=secret
+#    # guard 可选：--remote-sast=auto|always|off
 # Web API：
 # - Scan：`/scan/submit`（POST 提交 code/path），`/scan/results?offset=&limit=`（如配置 `SCAN_INGEST_TOKEN` 则需 `auth=<token>`），`/scan/runs`（扫描 Run 列表），`/scan/history?scan_id=`（按 Run 查看历史），`/scan/suggest_fix`（POST 生成 LLM 修复提示），SSE `/scan/events`，Dashboard `/scan/dashboard`（View: Latest/History）
 # - Guard：`/guard/ingest`（POST GuardReport JSON），`/guard/results?offset=&limit=`（如配置 `GUARD_INGEST_TOKEN` 则需 `auth=<token>`），SSE `/guard/events`，Dashboard `/guard/dashboard`
@@ -177,7 +186,12 @@ cargo run -p gitai-cli -- guard --github-check --github-issue "#123"
 # export ARCH_RATE_LIMIT_PER_SEC=10
 # 如需设置请求超时（毫秒，可选，0 或缺省为不限）：
 # export SCAN_TIMEOUT_MS=10000
+# export SCAN_TIMEOUT_MS=10000
 # export ARCH_TIMEOUT_MS=10000
+# 如需启用 AI 自动修复（Web 端点击修复时调用 LLM）：
+# export GITAI_LLM_KEY=sk-...
+# export GITAI_LLM_BASE=https://api.openai.com/v1  # 可选，默认 OpenAI
+# export GITAI_LLM_MODEL=gpt-3.5-turbo             # 可选，默认 gpt-3.5-turbo
 
 ### 运行 SOP（MCP → Web → 查看结果）
 

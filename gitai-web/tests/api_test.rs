@@ -2,6 +2,7 @@ use axum::{
     body::{self, Body},
     http::{Request, StatusCode},
 };
+use gitai_core::SCAN_ENVELOPE_VERSION_V1;
 use gitai_web::{AppState, ArchStore, GuardStore, ScanStore, router};
 use tower::ServiceExt;
 
@@ -28,6 +29,7 @@ async fn submit_scan_returns_findings() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -50,7 +52,11 @@ async fn submit_scan_returns_findings() {
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let items = body.as_array().unwrap();
+    assert_eq!(
+        body.get("version").and_then(|v| v.as_str()),
+        Some(gitai_core::SCAN_ENVELOPE_VERSION_V1)
+    );
+    let items = body.get("findings").and_then(|v| v.as_array()).unwrap();
     assert!(items.iter().any(|f| f.get("id") == Some(&"G-002".into()))); // mock finding
 }
 
@@ -93,6 +99,7 @@ async fn list_results_respects_paging() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -141,6 +148,7 @@ async fn list_results_requires_auth_when_token_set() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -207,6 +215,7 @@ async fn scan_runs_and_history_work() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -273,6 +282,7 @@ async fn scan_runs_and_history_require_auth_when_token_set() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -341,6 +351,7 @@ async fn scan_suggest_fix_returns_prompt() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -404,6 +415,7 @@ async fn scan_suggest_fix_requires_auth_when_token_set() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -464,6 +476,7 @@ async fn ingest_scan_requires_token() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -536,6 +549,7 @@ async fn list_results_reads_persisted_file() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -585,6 +599,7 @@ async fn arch_graph_persists_edges() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -628,6 +643,7 @@ async fn arch_graph_requires_auth_when_token_set() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -703,6 +719,7 @@ async fn ingest_guard_requires_token() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -757,6 +774,7 @@ async fn list_guard_results_requires_auth_when_token_set() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -809,6 +827,7 @@ async fn list_guard_results_reads_persisted_file() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app = router(state);
 
@@ -843,6 +862,7 @@ async fn list_guard_results_reads_persisted_file() {
         arch_rate_limit: None,
         scan_timeout_ms: None,
         arch_timeout_ms: None,
+        llm_client: None,
     };
     let app_cold = router(state_cold);
 

@@ -1,18 +1,19 @@
 use clap::{Args, ValueEnum};
 use gitai_core::{
     ArchitectureReport, DecisionStatus, FailOn, FindingStats, GuardDecision, GuardReport,
-    RequirementContext, ScanReport, SuggestFixReport,
+    ProviderError, RequirementContext, RequirementProvider, ScanReport, StoryMeta,
+    SuggestFixReport,
 };
-use gitai_github::RepoRef;
+use gitai_devtools::devops_mock::DevOpsMockProvider;
+use gitai_devtools::sast::SastClient;
+use gitai_github::{GitHubClient, RepoRef};
 use gitai_mcp::{ArchitectureTool, SuggestFixTool, tool::Tool};
-use gitai_scanner::{
-    GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, Severity, SuppressedFinding,
-    Vulnerability, native::NativeScanner,
-};
+use gitai_scanner::{PipelineConfig, ScanInputs, Severity, Vulnerability};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -20,7 +21,11 @@ const DEFAULT_MAX_FINDINGS: usize = 50;
 const DEFAULT_SNIPPET_CONTEXT_LINES: usize = 3;
 const MAX_HUMAN_FINDINGS: usize = 20;
 const MAX_CHANGED_FILES: usize = 300;
-const ALLOWED_EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "py", "java", "go"];
+
+const REMOTE_SAST_URL_ENV: &str = "GITAI_REMOTE_SAST_URL";
+const REMOTE_SAST_TOKEN_ENV: &str = "GITAI_REMOTE_SAST_TOKEN";
+const REMOTE_SAST_TIMEOUT_MS_ENV: &str = "GITAI_REMOTE_SAST_TIMEOUT_MS";
+const DEFAULT_REMOTE_SAST_TIMEOUT_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, Args)]
 pub struct GuardCmd {
@@ -51,6 +56,14 @@ pub struct GuardCmd {
     /// Strategy when multiple issue candidates are found during auto inference.
     #[arg(long, value_enum, default_value_t = IssueAutoStrategy::First)]
     pub github_issue_strategy: IssueAutoStrategy,
+
+    /// DevOps Story ID (e.g., DEV-123, PROJ-456) for fetching requirements from DevOps systems.
+    #[arg(long, value_name = "ID")]
+    pub story: Option<String>,
+
+    /// Story provider (auto, github, devops_mock). Defaults to auto.
+    #[arg(long, default_value = "auto")]
+    pub story_provider: String,
 
     /// GitHub API base URL (default: env GITHUB_API_BASE or https://api.github.com).
     #[arg(long)]
@@ -99,6 +112,18 @@ pub struct GuardCmd {
     /// Enable deep downstream dependency analysis for fix suggestions (slower).
     #[arg(long)]
     pub resolve_downstream: bool,
+
+    /// Remote SAST fallback mode (off/auto/always).
+    #[arg(long, value_enum, default_value_t = RemoteSastMode::Auto)]
+    pub remote_sast: RemoteSastMode,
+
+    /// Remote SAST base URL (or full endpoint). Defaults to env GITAI_REMOTE_SAST_URL.
+    #[arg(long)]
+    pub remote_sast_url: Option<String>,
+
+    /// Remote SAST token (optional). Defaults to env GITAI_REMOTE_SAST_TOKEN.
+    #[arg(long)]
+    pub remote_sast_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -130,6 +155,13 @@ pub enum OutputFormat {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RemoteSastMode {
+    Off,
+    Auto,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum IssueAutoStrategy {
     First,
     Fail,
@@ -141,10 +173,11 @@ pub enum GuardError {
     InvalidParams(String),
     #[error("io error: {0}")]
     Io(String),
-    #[error("git error: {0}")]
-    Git(String),
+    #[error(transparent)]
+    GitAi(#[from] gitai_core::GitAiError),
     #[error("json error: {0}")]
     Json(String),
+    // Legacy variants kept if needed, but Git(String) replaced by transparent GitAi
 }
 
 pub struct GuardOutcome {
@@ -165,9 +198,9 @@ pub async fn execute_guard(cmd: &GuardCmd) -> Result<GuardOutcome, GuardError> {
         .cloned()
         .collect::<Vec<_>>();
 
-    let scan = scan_files(&root, &scanned_files, &mut warnings)?;
+    let scan = scan_files(&root, &scanned_files, &mut warnings, cmd).await?;
 
-    let requirements = fetch_requirements(cmd, &root, &mut warnings).await?;
+    let requirements = fetch_requirements_unified(cmd, &root, &mut warnings).await?;
 
     let architecture = if scanned_files.is_empty() {
         None
@@ -287,7 +320,7 @@ async fn discover_changed_files(
         return Ok(Vec::new());
     }
 
-    let mut changed_files = discover_git_changes(root)?;
+    let mut changed_files = discover_git_changes(root).await?;
     if !changed_files.is_empty() {
         return Ok(changed_files);
     }
@@ -616,95 +649,35 @@ fn normalize_paths(paths: &[String]) -> Vec<String> {
 
 fn is_scannable_path(path: &str) -> bool {
     let path_norm = path.replace('\\', "/");
-    if path_norm.starts_with("target/") || path_norm.contains("/target/") {
-        return false;
-    }
-    if path_norm.starts_with("node_modules/") || path_norm.contains("/node_modules/") {
-        return false;
+    for ignored in gitai_core::config::DEFAULT_IGNORED_DIRS {
+        if path_norm.starts_with(&format!("{}/", ignored))
+            || path_norm.contains(&format!("/{}/", ignored))
+        {
+            return false;
+        }
     }
     Path::new(&path_norm)
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ALLOWED_EXTS.contains(&ext))
+        .map(|ext| gitai_core::config::is_scannable_ext(ext))
         .unwrap_or(false)
 }
 
-fn discover_git_changes(root: &Path) -> Result<Vec<String>, GuardError> {
-    let output = Command::new("git")
-        .args(["-c", "core.quotepath=false"])
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain=v1", "-uall"])
-        .output()
-        .map_err(|e| GuardError::Git(e.to_string()))?;
-    if !output.status.success() {
-        return Err(GuardError::Git(String::from_utf8_lossy(&output.stderr).to_string()));
-    }
-    Ok(parse_git_status_porcelain(&String::from_utf8_lossy(&output.stdout)))
+async fn discover_git_changes(root: &Path) -> Result<Vec<String>, GuardError> {
+    Ok(gitai_core::graph::discovery::discover_git_changes(root.to_string_lossy().as_ref()).await?)
 }
 
-fn parse_git_status_porcelain(out: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    for line in out.lines() {
-        let raw = line.trim_end();
-        if raw.len() < 4 {
-            continue;
-        }
-        let status = &raw[..2];
-        if status == "??" {
-            // untracked: "?? path"
-        } else if status.starts_with('D') || status.ends_with('D') {
-            continue;
-        }
-
-        let mut path = raw[3..].trim();
-        if let Some((_, to)) = path.split_once("->") {
-            path = to.trim();
-        }
-        if !path.is_empty() {
-            files.push(path.to_string());
-        }
-    }
-    files
-}
-
-fn scan_files(
+async fn scan_files(
     root: &Path,
     files: &[String],
     warnings: &mut Vec<String>,
+    cmd: &GuardCmd,
 ) -> Result<ScanReport, GuardError> {
-    let ignore = match GitAiIgnore::load_from_root(root) {
-        Ok(v) => v,
-        Err(err) => {
-            warnings.push(format!("failed to load .gitaiignore: {err}"));
-            None
-        }
-    };
-    if let Some(load) = ignore.as_ref() {
-        for w in &load.warnings {
-            warnings.push(format!("gitaiignore: {w}"));
-        }
-    }
+    use gitai_scanner::scan_pipeline;
 
-    let scanner = match OpengrepScanner::from_env() {
-        Ok(s) => Some(s),
-        Err(err) => {
-            warnings.push(format!("opengrep disabled: {err}"));
-            None
-        }
-    };
-
-    let engine = if scanner.is_some() { "opengrep+native+mock" } else { "native+mock" }.to_string();
-    let fallback_reason = scanner
-        .as_ref()
-        .map(|_| None)
-        .unwrap_or_else(|| Some("OpengrepScanner::from_env failed; used Native+Mock".to_string()));
-
-    let mut used_fallback = scanner.is_none();
-    let mut findings = Vec::new();
+    // Prepare file inputs for the unified pipeline
+    let mut file_inputs = Vec::new();
     let mut readable_files = Vec::new();
-
-    let native_scanner = NativeScanner::new();
 
     for rel in files {
         let path = root.join(rel);
@@ -719,70 +692,78 @@ fn scan_files(
             continue;
         }
         readable_files.push(rel.clone());
-
-        // Always run Native + Mock
-        findings.extend(native_scanner.scan_file(&path, &content));
-        findings.extend(MockScanner::scan_snippet(&content, Some(rel)));
-
-        if let Some(scanner) = &scanner {
-            match scanner.scan_snippet(&content, rel) {
-                Ok(mut v) => findings.append(&mut v),
-                Err(err) => {
-                    used_fallback = true;
-                    // If opengrep fails, we already ran Native+Mock, so just report the error as a finding
-                    findings.push(fallback_error(err, rel));
-                }
-            }
-        }
+        file_inputs.push((rel.clone(), content));
     }
 
-    let mut suppressed: Vec<SuppressedFinding> = Vec::new();
-    if let Some(load) = ignore
-        && !load.ignore.is_empty()
-    {
-        let filtered = load.ignore.apply(findings, Some(root));
-        findings = filtered.findings;
-        suppressed = filtered.suppressed;
-        if !suppressed.is_empty() {
-            warnings.push(format!(
-                "suppressed {count} findings via {file}",
-                count = suppressed.len(),
-                file = load.path.display()
-            ));
-        }
-    }
+    // Build remote SAST client if configured
+    let remote_client = build_remote_sast_client(cmd, warnings);
 
-    let mut stats = FindingStats::default();
-    for f in &findings {
-        stats.total += 1;
-        match f.severity {
-            Severity::Critical => stats.critical += 1,
-            Severity::High => stats.high += 1,
-            Severity::Medium => stats.medium += 1,
-            Severity::Low => stats.low += 1,
-        }
-    }
+    // Configure the unified pipeline
+    let config = PipelineConfig {
+        remote_mode: match cmd.remote_sast {
+            RemoteSastMode::Off => gitai_scanner::RemoteScanMode::Off,
+            RemoteSastMode::Auto => gitai_scanner::RemoteScanMode::Auto,
+            RemoteSastMode::Always => gitai_scanner::RemoteScanMode::Always,
+        },
+        remote_client,
+        ignore_root: Some(root.to_path_buf()),
+    };
 
+    // Execute the unified scan pipeline
+    let result = match scan_pipeline(ScanInputs::Files(file_inputs), config).await {
+        Ok(r) => r,
+        Err(err) => {
+            // Convert pipeline error to guard error
+            return Err(GuardError::InvalidParams(format!("scan_pipeline failed: {err}")));
+        }
+    };
+
+    // Add pipeline warnings to guard warnings
+    warnings.extend(result.envelope.warnings);
+
+    // Convert ScanEnvelopeV1 to ScanReport for backward compatibility
     Ok(ScanReport {
-        engine,
-        used_fallback,
-        fallback_reason,
+        engine: result.envelope.engine,
+        used_fallback: result.envelope.used_fallback,
+        fallback_reason: result.envelope.fallback_reason,
         files: readable_files,
-        findings,
-        suppressed,
-        stats,
+        findings: result.envelope.findings,
+        suppressed: result.envelope.suppressed,
+        stats: result.envelope.stats,
     })
 }
 
-fn fallback_error(err: ScannerError, path: &str) -> Vulnerability {
-    Vulnerability {
-        id: "SCAN_FALLBACK".to_string(),
-        severity: Severity::Low,
-        title: "Opengrep unavailable, used mock rules".to_string(),
-        description: format!("{err}"),
-        remediation: "Set OPENGREP_BIN to a Semgrep-compatible opengrep/semgrep binary (supports `--config` + `--json`) and set SEMGREP_RULES_PATH to semgrep-rules. Note: `cargo install opengrep` installs a different grep-like tool and is not compatible."
-            .to_string(),
-        location: gitai_scanner::Location { file: path.to_string(), line: 1 },
+fn build_remote_sast_client(cmd: &GuardCmd, warnings: &mut Vec<String>) -> Option<SastClient> {
+    if cmd.remote_sast == RemoteSastMode::Off {
+        return None;
+    }
+
+    let url = cmd
+        .remote_sast_url
+        .clone()
+        .or_else(|| std::env::var(REMOTE_SAST_URL_ENV).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())?;
+
+    let token = cmd
+        .remote_sast_token
+        .clone()
+        .or_else(|| std::env::var(REMOTE_SAST_TOKEN_ENV).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let timeout_ms = std::env::var(REMOTE_SAST_TIMEOUT_MS_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_REMOTE_SAST_TIMEOUT_MS);
+
+    match SastClient::new(url, Duration::from_millis(timeout_ms)) {
+        Ok(c) => Some(c.with_token(token)),
+        Err(err) => {
+            warnings.push(format!("remote_sast disabled: {err}"));
+            None
+        }
     }
 }
 
@@ -1026,80 +1007,6 @@ fn extract_two_texts(content: Vec<gitai_mcp::tool::ToolContent>) -> Option<(Stri
     if texts.len() >= 2 { Some((texts[0].clone(), texts[1].clone())) } else { None }
 }
 
-async fn fetch_requirements(
-    cmd: &GuardCmd,
-    root: &Path,
-    warnings: &mut Vec<String>,
-) -> Result<Option<RequirementContext>, GuardError> {
-    let issue_raw = if let Some(issue) = cmd
-        .github_issue
-        .as_ref()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(issue)
-    } else if cmd.github_issue_auto {
-        infer_issue_ref(cmd, root, warnings)?
-    } else {
-        None
-    };
-
-    let Some(issue_raw) = issue_raw else {
-        return Ok(None);
-    };
-
-    let (repo_from_ref, issue_number) = match parse_issue_ref(&issue_raw) {
-        Ok(v) => v,
-        Err(err) => {
-            warnings.push(format!("invalid github_issue '{issue_raw}': {err}"));
-            return Ok(None);
-        }
-    };
-
-    let repo = cmd
-        .github_repo
-        .clone()
-        .or(repo_from_ref)
-        .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
-        .or_else(|| infer_repo_from_git_remote(root).ok().flatten());
-
-    let Some(repo) = repo else {
-        warnings.push("repo missing; provide --github-repo or set GITHUB_REPOSITORY".to_string());
-        return Ok(None);
-    };
-
-    let repo_ref = match RepoRef::parse(&repo) {
-        Ok(r) => r,
-        Err(err) => {
-            warnings.push(format!("invalid repo '{repo}': {err}"));
-            return Ok(None);
-        }
-    };
-
-    let api_base = cmd
-        .github_api_base
-        .clone()
-        .or_else(|| std::env::var("GITHUB_API_BASE").ok())
-        .unwrap_or_else(|| "https://api.github.com".to_string());
-
-    let mut client = match gitai_github::GitHubClient::new(api_base) {
-        Ok(c) => c,
-        Err(err) => {
-            warnings.push(format!("github client init failed: {err}"));
-            return Ok(None);
-        }
-    };
-    client = client.with_token(std::env::var("GITHUB_TOKEN").ok());
-
-    match client.get_issue(&repo_ref, issue_number).await {
-        Ok(ctx) => Ok(Some(ctx)),
-        Err(err) => {
-            warnings.push(format!("fetch github issue failed: {err}"));
-            Ok(None)
-        }
-    }
-}
-
 fn parse_issue_ref(input: &str) -> Result<(Option<String>, u64), GuardError> {
     let raw = input.trim();
 
@@ -1261,7 +1168,7 @@ fn infer_repo_from_git_remote(root: &Path) -> Result<Option<String>, GuardError>
         .arg(root)
         .args(["remote", "get-url", "origin"])
         .output()
-        .map_err(|e| GuardError::Git(e.to_string()))?;
+        .map_err(|e| gitai_core::GitAiError::Io(e))?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -1279,7 +1186,7 @@ mod tests {
     #[test]
     fn parses_git_status_porcelain_basic() {
         let out = " M gitai-cli/src/main.rs\n?? new.txt\nD  old.rs\nR  a.rs -> b.rs\n";
-        let files = parse_git_status_porcelain(out);
+        let files = gitai_core::graph::discovery::parse_git_status_porcelain(out);
         assert!(files.contains(&"gitai-cli/src/main.rs".to_string()));
         assert!(files.contains(&"new.txt".to_string()));
         assert!(files.contains(&"b.rs".to_string()));
@@ -1301,5 +1208,246 @@ mod tests {
         assert_eq!(extract_issue_numbers("closes #123"), vec![123]);
         assert_eq!(extract_issue_numbers("no issue here"), Vec::<u64>::new());
         assert_eq!(extract_issue_numbers("refs #1 and owner/repo#2 and #1"), vec![1, 2]);
+    }
+}
+
+// ============================================================================
+// Provider Factory & GitHub Issue Provider
+// ============================================================================
+
+/// GitHub Issue Provider (CLI 版本，适配 RequirementProvider)
+struct GitHubIssueProviderForCLI {
+    client: GitHubClient,
+    repo: RepoRef,
+}
+
+impl GitHubIssueProviderForCLI {
+    fn new(client: GitHubClient, repo: RepoRef) -> Self {
+        Self { client, repo }
+    }
+}
+
+#[async_trait::async_trait]
+impl RequirementProvider for GitHubIssueProviderForCLI {
+    async fn fetch_story(
+        &self,
+        id: &str,
+    ) -> std::result::Result<RequirementContext, ProviderError> {
+        let issue_number: u64 = id
+            .trim_start_matches('#')
+            .parse()
+            .map_err(|_| ProviderError::Parse(format!("Invalid GitHub Issue number: {}", id)))?;
+
+        self.client
+            .get_issue(&self.repo, issue_number)
+            .await
+            .map_err(|e| {
+                if matches!(e, gitai_github::GitHubError::Http { status: 404, .. }) {
+                    ProviderError::NotFound(id.to_string())
+                } else {
+                    ProviderError::Network(e.to_string())
+                }
+            })
+    }
+
+    async fn search_stories(
+        &self,
+        _query: &str,
+        _limit: usize,
+    ) -> std::result::Result<Vec<StoryMeta>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn name(&self) -> &str {
+        "github"
+    }
+
+    fn is_available(&self) -> bool {
+        std::env::var("GITHUB_TOKEN").is_ok()
+    }
+}
+
+/// 从环境变量和命令创建 Providers
+fn create_providers(cmd: &GuardCmd, root: &Path) -> Vec<Arc<dyn RequirementProvider>> {
+    let mut providers: Vec<Arc<dyn RequirementProvider>> = Vec::new();
+
+    // 1. GitHub Provider (如果配置了 GITHUB_TOKEN 和 repo)
+    if std::env::var("GITHUB_TOKEN").is_ok() {
+        let repo = cmd
+            .github_repo
+            .clone()
+            .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
+            .or_else(|| infer_repo_from_git_remote(root).ok().flatten());
+
+        if let Some(repo_str) = repo {
+            if let Ok(repo_ref) = RepoRef::parse(&repo_str) {
+                let api_base = cmd
+                    .github_api_base
+                    .clone()
+                    .or_else(|| std::env::var("GITHUB_API_BASE").ok())
+                    .unwrap_or_else(|| "https://api.github.com".to_string());
+
+                if let Ok(client) = GitHubClient::new(api_base) {
+                    providers.push(Arc::new(GitHubIssueProviderForCLI::new(client, repo_ref)));
+                }
+            }
+        }
+    }
+
+    // 2. Mock DevOps Provider (如果配置了 DEVOPS_MOCK_URL)
+    if let Ok(url) = std::env::var("DEVOPS_MOCK_URL") {
+        let url = url.trim().to_string();
+        if !url.is_empty() {
+            providers.push(Arc::new(DevOpsMockProvider::new(url)));
+        }
+    }
+
+    providers
+}
+
+/// 统一的需求获取函数 (支持 GitHub Issue 和 DevOps Story)
+async fn fetch_requirements_unified(
+    cmd: &GuardCmd,
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<RequirementContext>, GuardError> {
+    // 优先级 1: --story 参数 (新的 DevOps Story 集成)
+    if let Some(story_id) = cmd.story.as_ref().filter(|s| !s.is_empty()) {
+        let providers = create_providers(cmd, root);
+
+        if providers.is_empty() {
+            warnings.push(
+                "No available providers. Configure GITHUB_TOKEN/GITHUB_REPOSITORY or DEVOPS_MOCK_URL".to_string()
+            );
+            return Ok(None);
+        }
+
+        // 选择 Provider
+        let provider = if cmd.story_provider == "auto" {
+            providers.iter().find(|p| p.is_available()).cloned()
+        } else {
+            providers
+                .iter()
+                .find(|p| p.name() == cmd.story_provider)
+                .cloned()
+        };
+
+        let provider = match provider {
+            Some(p) => p,
+            None => {
+                warnings.push(format!(
+                    "Provider '{}' not found or unavailable. Available: {}",
+                    cmd.story_provider,
+                    providers
+                        .iter()
+                        .map(|p| p.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+                return Ok(None);
+            }
+        };
+
+        // 获取 Story
+        match provider.fetch_story(story_id).await {
+            Ok(ctx) => return Ok(Some(ctx)),
+            Err(ProviderError::NotFound(id)) => {
+                warnings.push(format!("Story '{}' not found", id));
+                return Ok(None);
+            }
+            Err(ProviderError::Network(msg)) => {
+                warnings.push(format!("Network error fetching story: {}", msg));
+                return Ok(None);
+            }
+            Err(ProviderError::Parse(msg)) => {
+                warnings.push(format!("Parse error: {}", msg));
+                return Ok(None);
+            }
+            Err(e) => {
+                warnings.push(format!("Failed to fetch story: {:?}", e));
+                return Ok(None);
+            }
+        }
+    }
+
+    // 优先级 2: --github-issue 参数 (原有 GitHub 集成)
+    if cmd.github_issue.is_some() || cmd.github_issue_auto {
+        return fetch_requirements_legacy(cmd, root, warnings).await;
+    }
+
+    Ok(None)
+}
+
+/// 原有的 GitHub Issue 需求获取逻辑 (保持向后兼容)
+async fn fetch_requirements_legacy(
+    cmd: &GuardCmd,
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<RequirementContext>, GuardError> {
+    let issue_raw = if let Some(issue) = cmd
+        .github_issue
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(issue)
+    } else if cmd.github_issue_auto {
+        infer_issue_ref(cmd, root, warnings)?
+    } else {
+        None
+    };
+
+    let Some(issue_raw) = issue_raw else {
+        return Ok(None);
+    };
+
+    let (repo_from_ref, issue_number) = match parse_issue_ref(&issue_raw) {
+        Ok(v) => v,
+        Err(err) => {
+            warnings.push(format!("invalid github_issue '{issue_raw}': {err}"));
+            return Ok(None);
+        }
+    };
+
+    let repo = cmd
+        .github_repo
+        .clone()
+        .or(repo_from_ref)
+        .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
+        .or_else(|| infer_repo_from_git_remote(root).ok().flatten());
+
+    let Some(repo) = repo else {
+        warnings.push("repo missing; provide --github-repo or set GITHUB_REPOSITORY".to_string());
+        return Ok(None);
+    };
+
+    let repo_ref = match RepoRef::parse(&repo) {
+        Ok(r) => r,
+        Err(err) => {
+            warnings.push(format!("invalid repo '{repo}': {err}"));
+            return Ok(None);
+        }
+    };
+
+    let api_base = cmd
+        .github_api_base
+        .clone()
+        .or_else(|| std::env::var("GITHUB_API_BASE").ok())
+        .unwrap_or_else(|| "https://api.github.com".to_string());
+
+    let client = match GitHubClient::new(api_base) {
+        Ok(c) => c,
+        Err(err) => {
+            warnings.push(format!("failed to create GitHub client: {err}"));
+            return Ok(None);
+        }
+    };
+
+    match client.get_issue(&repo_ref, issue_number).await {
+        Ok(ctx) => Ok(Some(ctx)),
+        Err(err) => {
+            warnings.push(format!("failed to fetch issue {issue_number}: {err}"));
+            Ok(None)
+        }
     }
 }

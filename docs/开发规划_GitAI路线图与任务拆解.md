@@ -3,6 +3,7 @@
 > 创建时间：2025-12-18  
 > 用途：把“评审结论 → 可执行开发计划”固化为可跟踪的任务清单  
 > 建议更新节奏：每周回顾一次（补充 owner、状态、阻塞点与验收结果）
+> v0.2+ 课程关联的细化任务清单：`docs/开发计划_v0.2+_一致性与工程化_课程关联任务清单.md`
 
 ## 0. 总目标与推进原则
 
@@ -150,13 +151,13 @@
 
 | ID | 优先级 | 里程碑 | 工作流 | 任务 | 状态 | 依赖 | 验收要点 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| GITAI-001 | P0 | M0 | Docs | 明确 v0.1 范围并同步 README/PROJECT_BRIEF | TODO | 方案选择 | 文档与实现不再明显冲突 |
-| GITAI-002 | P0 | M0 | Web | 修复 `/scan/results` 返回结构与 dashboard JS 使用不一致 | TODO | 无 | 历史加载/详情/过滤稳定 |
+| GITAI-001 | P0 | M0 | Docs | 明确 v0.1 范围并同步 README/PROJECT_BRIEF | Done | 方案选择 | 文档与实现不再明显冲突 |
+| GITAI-002 | P0 | M0 | Web | 修复 `/scan/results` 返回结构与 dashboard JS 使用不一致 | Done | 无 | 历史加载/详情/过滤稳定 |
 | GITAI-003 | P0 | M1 | CLI | 新增 `gitai-cli guard`（变更收集→扫描→架构→决策） | Done | GITAI-002 | 能输出 human/json 报告与 exit code |
 | GITAI-004 | P1 | M1 | Core | 统一报告 schema（scan+arch+decision）并支持 JSONL 持久化 | Done | GITAI-003 | `validate_jsonl(kind=guard)` 可校验 |
 | GITAI-005 | P1 | M1 | Web | 增加统一 ingest（或复用现有）接收 guard 报告并展示 | Done | GITAI-004 | Web 可查看守护运行记录（`/guard/dashboard`） |
 | GITAI-006 | P0 | M2 | Scanner | `.gitaiignore` 解析与过滤（id/path/severity 最小集） | Done | GITAI-003 | 同输入可稳定过滤并可解释 |
-| GITAI-007 | P1 | M2 | Devtools | mock SAST/DevOps API（先做 SAST 兜底） | TODO | 无 | opengrep 不可用时可切远程 |
+| GITAI-007 | P1 | M2 | Devtools | mock SAST/DevOps API（先做 SAST 兜底） | Done | 无 | opengrep 不可用时可切远程 |
 | GITAI-GH-001 | P0 | M3 | Infra | GitHub API Client：auth/base-url/UA/rate-limit/error model | Done | 无 | 纯单测覆盖 401/403/404/限流（不依赖外网/不启监听端口） |
 | GITAI-GH-002 | P0 | M3 | CLI | Repo 识别：从 git remote 解析 `owner/repo`（支持 ssh/https） | Done | GITAI-GH-001 | 常见 remote 形态解析正确 |
 | GITAI-GH-003 | P0 | M3 | CLI | 需求标识解析：`#123`/`owner/repo#123`/PR number 输入与自动识别 | Done | GITAI-GH-002 | 能从 branch/commit/参数提取并可关闭自动 |
@@ -173,7 +174,7 @@
 | GITAI-012 | P2 | M4 | Arch | tree-sitter 语义图谱 v1：选定 1 门语言先打通 | Done | GITAI-003 | Rust：输出符号级节点/边 + impact（`granularity=symbol`） |
 | GITAI-013 | P2 | M4 | Arch | 增量更新 v1（只更新变更文件） | Done | GITAI-012 | Rust：符号图谱缓存（`.cache/gitai/rust_symbol_graph_v1.json`），复用未变更文件的解析结果 |
 | GITAI-015 | P2 | M4 | Arch | SymbolGraph schema v1（版本化契约） | Done | GITAI-013 | MCP 输出 `symbol_graph`（`SymbolGraphV1`）+ `validate_jsonl(kind=symbol_graph)` |
-| GITAI-014 | P2 | M5 | Web | 架构/扫描/决策统一事件模型并实时高亮 | TODO | GITAI-005 | UI 能看到“改了哪、影响谁、风险如何” |
+| GITAI-014 | P2 | M5 | Web | 架构/扫描/决策统一事件模型并实时高亮 | Done | GITAI-005 | UI 能看到“改了哪、影响谁、风险如何” |
 
 ## 4. 风险与依赖（提前写清，避免中途踩坑）
 

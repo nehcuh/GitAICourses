@@ -6,12 +6,36 @@ use gitai_mcp::{
     McpServer, MockScanTool, RequirementAlignmentPrompt, ResourceInfo, SecureFixPrompt,
     ServerConfig, SuggestFixTool, ToolRegistry, handshake::ServerCapabilities,
 };
-use gitai_web::{AppState, ArchStore, GuardStore, ScanStore, serve as web_serve};
-use tracing::{error, info};
+use gitai_web::{AppState, ArchStore, GuardStore, ScanStore, llm::LlmClient, serve as web_serve};
+use serde::Deserialize;
+use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 mod github_writeback;
 mod guard;
+
+#[derive(Deserialize, Debug)]
+struct LlmConfig {
+    api_key: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    temperature: Option<f64>,
+}
+
+impl LlmConfig {
+    fn load() -> Option<Self> {
+        let home = dirs::home_dir()?;
+        let path = home.join(".config").join("gitai").join("llm.toml");
+        if path.exists() {
+            let content = std::fs::read_to_string(&path).ok()?;
+            match toml::from_str(&content) {
+                Ok(c) => return Some(c),
+                Err(e) => warn!("Failed to parse llm.toml: {}", e),
+            }
+        }
+        None
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "gitai-cli", about = "GitAI MCP/Web entrypoint", version, author)]
@@ -52,6 +76,8 @@ enum Commands {
     },
     /// 运行 Guard（扫描→结构→需求→修复提示→决策）
     Guard(guard::GuardCmd),
+    /// 安装/检查依赖 (scan rules, opengrep)
+    Setup,
 }
 
 #[tokio::main]
@@ -117,6 +143,29 @@ async fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 arch_timeout_ms: std::env::var("ARCH_TIMEOUT_MS")
                     .ok()
                     .and_then(|v| v.parse().ok()),
+                llm_client: {
+                    let file_cfg = LlmConfig::load();
+                    let api_key = std::env::var("GITAI_LLM_KEY")
+                        .ok()
+                        .or_else(|| file_cfg.as_ref().and_then(|c| c.api_key.clone()));
+
+                    if let Some(key) = api_key {
+                        let base = std::env::var("GITAI_LLM_BASE")
+                            .ok()
+                            .or_else(|| file_cfg.as_ref().and_then(|c| c.base_url.clone()));
+                        let model = std::env::var("GITAI_LLM_MODEL")
+                            .ok()
+                            .or_else(|| file_cfg.as_ref().and_then(|c| c.model.clone()));
+                        let temp = std::env::var("GITAI_LLM_TEMPERATURE")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .or_else(|| file_cfg.as_ref().and_then(|c| c.temperature));
+
+                        Some(LlmClient::new(key, base, model, temp))
+                    } else {
+                        None
+                    }
+                },
             };
             web_serve(addr, state).await?;
             Ok(0)
@@ -145,13 +194,27 @@ async fn run() -> Result<i32, Box<dyn std::error::Error>> {
 
             Ok(outcome.exit_code)
         }
+        Commands::Setup => match gitai_scanner::setup::ensure_opengrep_available().await {
+            Ok(path) => {
+                info!("Opengrep is available at: {}", path.display());
+                Ok(0)
+            }
+            Err(e) => {
+                error!("Setup failed: {}", e);
+                Err(Box::new(e))
+            }
+        },
     }
 }
 
 fn init_tracing(level: &str) -> Result<(), Box<dyn std::error::Error>> {
     let env_filter = EnvFilter::try_from_default_env()
         .or_else(|_| EnvFilter::try_new(level))
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+        .add_directive("gitai_cli=info".parse().unwrap())
+        .add_directive("gitai_scanner=info".parse().unwrap())
+        .add_directive("gitai_web=info".parse().unwrap())
+        .add_directive("gitai_mcp=info".parse().unwrap());
 
     fmt()
         .with_env_filter(env_filter)
