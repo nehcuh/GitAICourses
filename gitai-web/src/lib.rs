@@ -2908,6 +2908,91 @@ async fn scan_dashboard() -> Html<String> {
                 t = setTimeout(fn, delay);
               };
             }
+
+            // Keyboard navigation
+            document.addEventListener('keydown', (e) => {
+                // Only handle keyboard nav when dashboard is visible
+                if (viewEl.value === 'compare') return;
+
+                const filtered = state.filtered;
+                if (filtered.length === 0) return;
+
+                // Find current selection index
+                let currentIndex = filtered.findIndex(item => item === state.selected);
+                if (currentIndex === -1 && filtered.length > 0) {
+                    currentIndex = 0;
+                }
+
+                switch(e.key) {
+                    case 'ArrowDown':
+                        e.preventDefault();
+                        if (currentIndex < filtered.length - 1) {
+                            currentIndex++;
+                            showDetail(filtered[currentIndex]);
+                            // Scroll into view
+                            setTimeout(() => {
+                                const cards = list.querySelectorAll('.card');
+                                if (cards[currentIndex]) {
+                                    cards[currentIndex].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                                }
+                            }, 50);
+                        }
+                        break;
+                    case 'ArrowUp':
+                        e.preventDefault();
+                        if (currentIndex > 0) {
+                            currentIndex--;
+                            showDetail(filtered[currentIndex]);
+                            setTimeout(() => {
+                                const cards = list.querySelectorAll('.card');
+                                if (cards[currentIndex]) {
+                                    cards[currentIndex].scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                                }
+                            }, 50);
+                        }
+                        break;
+                    case 'ArrowRight':
+                        e.preventDefault();
+                        // Focus on detail panel
+                        const detailPanel = document.getElementById('detail');
+                        if (detailPanel) {
+                            detailPanel.focus();
+                        }
+                        break;
+                    case 'ArrowLeft':
+                        e.preventDefault();
+                        // Focus on first input
+                        if (qEl) {
+                            qEl.focus();
+                        }
+                        break;
+                    case 'Enter':
+                        e.preventDefault();
+                        // Copy location of current selected item
+                        if (state.selected) {
+                            const f = unwrap(state.selected);
+                            const text = f.location ? `${f.location.file}:${f.location.line}` : '';
+                            if (text) {
+                                navigator.clipboard.writeText(text).then(() => ping('Copied location!'));
+                            }
+                        }
+                        break;
+                    case 'Escape':
+                        e.preventDefault();
+                        // Clear selection
+                        state.selected = null;
+                        detail.innerHTML = '<div class="section muted">点击左侧卡片查看详情</div>';
+                        render(filtered);
+                        break;
+                    case '/':
+                    case 'f':
+                        if (!e.ctrlKey && !e.metaKey) {
+                            e.preventDefault();
+                            if (qEl) qEl.focus();
+                        }
+                        break;
+                }
+            });
       </script>
         "##,
     ))
