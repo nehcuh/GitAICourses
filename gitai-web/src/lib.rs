@@ -74,7 +74,8 @@ pub fn router(state: AppState) -> Router {
                     .route("/submit", post(submit_scan))
                     .route("/ingest", post(ingest_scan))
                     .route("/events", get(scan_events))
-                    .route("/dashboard", get(scan_dashboard)),
+                    .route("/dashboard", get(scan_dashboard))
+                    .route("/run", get(get_scan_run)),
                 state.scan_limit,
             ),
             state.scan_rate_limit,
@@ -112,6 +113,7 @@ pub fn router(state: AppState) -> Router {
     );
 
     Router::new()
+        .route("/", get(console_home))
         .route("/health", get(health))
         .nest("/scan", scan_router)
         .nest("/guard", guard_router)
@@ -130,6 +132,8 @@ async fn health(State(state): State<AppState>) -> Response {
 struct ScanResponse {
     total: usize,
     items: Vec<Vulnerability>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_info: Option<ScanRunSummary>,
 }
 
 #[derive(Serialize)]
@@ -153,29 +157,36 @@ struct GuardResponse {
 #[instrument]
 async fn list_results(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(paging): Query<PagingParams>,
 ) -> Response {
-    if let Some(token) = &state.ingest_token
-        && !verify_auth(&paging.auth, token)
-    {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    if let Some(expected) = &state.ingest_token {
+        let provided = paging.auth.clone().or_else(|| extract_scan_token(&headers));
+        if !verify_auth(&provided, expected) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
+        }
     }
     let findings = state.store.latest_run_findings().await;
+    let run_info = state.store.get_latest_run_summary().await;
     let filtered = filter_findings(findings, &paging);
     let total = filtered.len();
     let items = paginate(filtered, paging.offset.unwrap_or(0), paging.limit.unwrap_or(100));
-    (StatusCode::OK, Json(ScanResponse { total, items })).into_response()
+    (StatusCode::OK, Json(ScanResponse { total, items, run_info })).into_response()
 }
 
 #[instrument]
 async fn list_scan_history(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<ScanHistoryParams>,
 ) -> Response {
-    if let Some(token) = &state.ingest_token
-        && !verify_auth(&params.auth, token)
-    {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    if let Some(expected) = &state.ingest_token {
+        let provided = params.auth.clone().or_else(|| extract_scan_token(&headers));
+        if !verify_auth(&provided, expected) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
+        }
     }
 
     let history = state.store.list_history().await;
@@ -186,14 +197,18 @@ async fn list_scan_history(
 }
 
 #[instrument]
+#[instrument]
 async fn list_scan_runs(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<ScanRunsParams>,
 ) -> Response {
-    if let Some(token) = &state.ingest_token
-        && !verify_auth(&params.auth, token)
-    {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    if let Some(expected) = &state.ingest_token {
+        let provided = params.auth.clone().or_else(|| extract_scan_token(&headers));
+        if !verify_auth(&provided, expected) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
+        }
     }
 
     let runs = state.store.list_runs().await;
@@ -203,16 +218,45 @@ async fn list_scan_runs(
     (StatusCode::OK, Json(ScanRunsResponse { total, items })).into_response()
 }
 
+#[derive(Deserialize, Debug)]
+struct ScanRunParams {
+    scan_id: String,
+    auth: Option<String>,
+}
+
+#[instrument]
+async fn get_scan_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<ScanRunParams>,
+) -> Response {
+    if let Some(expected) = &state.ingest_token {
+        let provided = params.auth.clone().or_else(|| extract_scan_token(&headers));
+        if !verify_auth(&provided, expected) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
+        }
+    }
+
+    match state.store.get_run(&params.scan_id).await {
+        Some(env) => (StatusCode::OK, Json(env)).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({"error":"run not found"}))).into_response(),
+    }
+}
+
 #[instrument(skip(state, req))]
 async fn scan_suggest_fix(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(auth): Query<AuthParam>,
     Json(req): Json<SuggestFixRequest>,
 ) -> Response {
-    if let Some(token) = &state.ingest_token
-        && !verify_auth(&auth.auth, token)
-    {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"}))).into_response();
+    if let Some(expected) = &state.ingest_token {
+        let provided = auth.auth.clone().or_else(|| extract_scan_token(&headers));
+        if !verify_auth(&provided, expected) {
+            return (StatusCode::UNAUTHORIZED, Json(json!({"error":"unauthorized"})))
+                .into_response();
+        }
     }
 
     let context_lines = req.context_lines.unwrap_or(4).min(50);
@@ -512,10 +556,8 @@ async fn submit_scan(
         Ok(pipeline_result) => {
             let envelope = pipeline_result.envelope;
 
-            // 存储 findings
-            store
-                .append_with_source(envelope.findings.clone(), "submit")
-                .await;
+            // 存储完整 envelope（保留 engine/fallback/warnings/suppressed 等 run 元信息）
+            store.ingest_envelope(envelope.clone(), "submit").await;
 
             (StatusCode::ACCEPTED, Json(envelope)).into_response()
         }
@@ -527,11 +569,11 @@ async fn submit_scan(
     }
 }
 
-#[instrument(skip(req, state))]
+#[instrument(skip(json, state))]
 async fn ingest_scan(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<IngestRequest>,
+    Json(json): Json<Value>,
 ) -> Response {
     if let Some(expected) = state.ingest_token.as_ref() {
         let provided = extract_scan_token(&headers);
@@ -541,12 +583,54 @@ async fn ingest_scan(
         }
     }
 
-    let outcome = apply_gitaiignore(req.findings);
-    state
-        .store
-        .append_with_source(outcome.findings, "ingest")
-        .await;
-    (StatusCode::ACCEPTED, Json(serde_json::json!({ "status": "ok" }))).into_response()
+    // Try parsing as Envelope V1
+    if let Ok(env) = serde_json::from_value::<ScanEnvelopeV1>(json.clone()) {
+        // Ensure web-side ignore rules apply (consistency with submit/pipeline/guard).
+        let outcome = apply_gitaiignore(env.findings);
+        let mut warnings = env.warnings;
+        warnings.extend(outcome.warnings);
+        let mut suppressed = env.suppressed;
+        suppressed.extend(outcome.suppressed);
+
+        let env = ScanEnvelopeV1::new(
+            env.engine,
+            env.used_fallback,
+            env.fallback_reason,
+            env.remote_used,
+            warnings,
+            suppressed,
+            outcome.findings,
+        );
+
+        state.store.ingest_envelope(env, "ingest").await;
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "status": "ok", "type": "envelope" })),
+        )
+            .into_response();
+    }
+
+    // Fallback: Try parsing as Legacy IngestRequest
+    if let Ok(req) = serde_json::from_value::<IngestRequest>(json) {
+        let outcome = apply_gitaiignore(req.findings);
+        let env = ScanEnvelopeV1::new(
+            "legacy".to_string(),
+            false,
+            None,
+            false,
+            outcome.warnings,
+            outcome.suppressed,
+            outcome.findings,
+        );
+        state.store.ingest_envelope(env, "ingest").await;
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "status": "ok", "type": "legacy" })),
+        )
+            .into_response();
+    }
+
+    (StatusCode::BAD_REQUEST, Json(json!({"error":"invalid payload"}))).into_response()
 }
 
 #[instrument(skip(report, state))]
@@ -588,7 +672,7 @@ fn apply_gitaiignore(findings: Vec<Vulnerability>) -> IgnoreOutcome {
     let Some(load) = load else {
         return IgnoreOutcome { findings, ..Default::default() };
     };
-    let mut warnings = load.warnings.clone();
+    let warnings = load.warnings.clone();
     for w in &warnings {
         warn!(warning = %w, "gitaiignore warning");
     }
@@ -690,12 +774,29 @@ fn extract_named_token(headers: &HeaderMap, header: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn extract_cookie_token(headers: &HeaderMap, key: &str) -> Option<String> {
+    headers
+        .get("cookie")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|cookie_str| {
+            cookie_str.split(';').find_map(|s| {
+                let s = s.trim();
+                let prefix = format!("{}=", key);
+                if s.starts_with(&prefix) { Some(s[prefix.len()..].to_string()) } else { None }
+            })
+        })
+}
+
 fn extract_scan_token(headers: &HeaderMap) -> Option<String> {
-    extract_bearer_token(headers).or_else(|| extract_named_token(headers, "x-scan-token"))
+    extract_bearer_token(headers)
+        .or_else(|| extract_named_token(headers, "x-scan-token"))
+        .or_else(|| extract_cookie_token(headers, "gitai_token"))
 }
 
 fn extract_guard_token(headers: &HeaderMap) -> Option<String> {
-    extract_bearer_token(headers).or_else(|| extract_named_token(headers, "x-guard-token"))
+    extract_bearer_token(headers)
+        .or_else(|| extract_named_token(headers, "x-guard-token"))
+        .or_else(|| extract_cookie_token(headers, "gitai_token"))
 }
 
 fn verify_auth(provided: &Option<String>, expected: &str) -> bool {
@@ -778,65 +879,49 @@ async fn arch_graph(State(state): State<AppState>, Json(req): Json<Value>) -> Re
 }
 
 // 简易可视化页面：通过 SSE(/arch/events) 展示存储的依赖边；也支持手动 POST /arch/graph。
-async fn arch_dashboard() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>GitAI Architecture Graph</title>
-  <style>
-    :root { --bg:#0f172a; --card:#111827; --text:#e5e7eb; --muted:#94a3b8; --accent:#22d3ee; }
-    body { margin:0; font-family:"Inter",system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
-    header { padding:20px 24px; display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.03); position:sticky; top:0; }
-    h2 { margin:0; font-size:20px; letter-spacing:0.3px; }
+async fn arch_dashboard() -> Html<String> {
+    Html(render_layout(
+        "Architecture",
+        "Arch",
+        r#"
     .pill { padding:6px 12px; border-radius:999px; background:rgba(34,211,238,0.12); color:var(--accent); font-weight:800; font-size:12px; text-transform:uppercase; letter-spacing:0.4px; }
-    main { padding:20px 24px 40px; display:grid; grid-template-columns: 1.6fr 1fr; gap:16px; align-items:start; }
-    .panel { background:var(--card); border:1px solid rgba(255,255,255,0.06); border-radius:14px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,0.3); }
-    input { background:#0b1220; color:var(--text); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; min-width:260px; }
-    textarea { width:100%; height:140px; background:#0b1220; color:var(--text); border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:10px; }
-    button { margin-top:10px; padding:10px 12px; border:none; border-radius:10px; background:var(--accent); color:#0b1220; font-weight:800; cursor:pointer; }
-    button:hover { opacity:0.9; }
-    .muted { color:var(--muted); font-size:12px; }
     #svgWrap { margin-top:12px; background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:12px; overflow:auto; }
     svg { display:block; min-width:700px; min-height:360px; }
     pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.5; color:#cbd5e1; }
     .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-    #toast { position:fixed; bottom:18px; right:18px; background:rgba(17,24,39,0.92); border:1px solid rgba(255,255,255,0.08); padding:10px 12px; border-radius:12px; opacity:0; transition:opacity 0.2s ease; }
-    #toast.show { opacity:1; }
-  </style>
-</head>
-<body>
-  <header>
-    <h2>Architecture Graph</h2>
-    <span class="pill">/arch</span>
-  </header>
-  <main>
+    body main { display:grid; grid-template-columns: 1.6fr 1fr; gap:16px; align-items:start; }
+    @media (max-width: 1000px) { body main { grid-template-columns: 1fr; } }
+        "#,
+        r##"
     <section class="panel">
       <div class="row">
-        <input id="auth" placeholder="auth token (optional, for /arch/events + /arch/graph)" />
-        <button id="connect" style="margin-top:0;">Connect</button>
+        <input id="auth" placeholder="auth token (optional)" class="form-input" />
+        <button id="connect" class="btn" style="margin-top:0;">Connect</button>
         <div class="muted">SSE /arch/events · POST /arch/graph</div>
       </div>
-      <textarea id="payload">{ "edges": [ { "from": "A", "to": "B" }, { "from": "B", "to": "C" } ] }</textarea>
-      <button id="run">POST /arch/graph</button>
+      <div class="row" style="margin-top:12px;">
+         <input id="search" placeholder="Search node..." class="form-input" style="flex:1;" />
+      </div>
+      <textarea id="payload" style="display:none;">{ "edges": [] }</textarea>
+      <!-- Hidden POST UI for now to clean up, can be toggled if needed -->
+      
       <div id="svgWrap"><svg id="svg" xmlns="http://www.w3.org/2000/svg"></svg></div>
-      <div class="muted" style="margin-top:10px;">提示：生产环境请前置鉴权/限流。</div>
     </section>
     <section class="panel">
-      <div class="muted" style="margin-bottom:10px;">Mermaid source (copy/paste)</div>
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <div class="muted">Mermaid source</div>
+          <button class="btn outline" style="padding:4px 8px; font-size:11px;" onclick="copyMermaid()">Copy</button>
+      </div>
       <pre id="mermaid">Waiting for /arch/events ...</pre>
     </section>
-  </main>
-  <div id="toast"></div>
-  <script>
+    <div id="toast" class="toast"></div>
+    <script>
     const authEl = document.getElementById('auth');
     const connectBtn = document.getElementById('connect');
-    const runBtn = document.getElementById('run');
-    const payloadEl = document.getElementById('payload');
     const svg = document.getElementById('svg');
     const mermaidEl = document.getElementById('mermaid');
     const toast = document.getElementById('toast');
+    const searchEl = document.getElementById('search');
     let evtSource = null;
 
     const params = new URLSearchParams(location.search);
@@ -960,6 +1045,31 @@ async fn arch_dashboard() -> Html<&'static str> {
       mermaidEl.textContent = buildMermaid(edges);
       renderSvg(edges);
     }
+    
+    // Highlight logic
+    searchEl.oninput = () => {
+        const q = (searchEl.value || '').trim().toLowerCase();
+        const groups = svg.querySelectorAll('g');
+        groups.forEach(g => {
+            const text = (g.textContent || '').toLowerCase();
+            const rect = g.querySelector('rect');
+            if(rect) {
+                if (q && text.includes(q)) {
+                    rect.setAttribute('stroke', '#f59e0b');
+                    rect.setAttribute('stroke-width', '3');
+                } else {
+                    rect.setAttribute('stroke', 'rgba(255,255,255,0.16)');
+                    rect.setAttribute('stroke-width', '1');
+                }
+            }
+        });
+    };
+    
+    window.copyMermaid = function() {
+        navigator.clipboard.writeText(mermaidEl.textContent)
+          .then(() => ping('Copied!'))
+          .catch(() => ping('Failed to copy'));
+    };
 
     function connectSse() {
       if (evtSource) {
@@ -980,205 +1090,386 @@ async fn arch_dashboard() -> Html<&'static str> {
           const edges = Array.isArray(data) ? data : (data.edges || []);
           renderEdges(edges);
           ping(`Updated (${(edges || []).length} edges)`);
+          // Trigger search highlight again after update
+          if(searchEl.value) searchEl.oninput();
         } catch (err) {
           ping('Error');
           mermaidEl.textContent = 'Error: ' + err;
-          svg.innerHTML = '';
+          // svg.innerHTML = ''; // Don't clear svg on error, keep old one
         }
       };
       evtSource.onerror = () => { ping('SSE error'); };
       ping('Connected');
     }
 
-    async function postGraph() {
-      try {
-        const body = JSON.parse(payloadEl.value || '{}');
-        const auth = (authEl.value || '').trim();
-        if (auth && !body.auth && !body.token) body.auth = auth;
-        const res = await fetch('/arch/graph', {
-          method:'POST',
-          headers:{'content-type':'application/json'},
-          body: JSON.stringify(body),
-        });
-        const json = await res.json();
-        if (!res.ok) {
-          ping('Error');
-          mermaidEl.textContent = 'Error: ' + (json.error || res.statusText || 'request failed');
-          svg.innerHTML = '';
-          return;
-        }
-        const edges = json.edges || [];
-        renderEdges(edges);
-        ping(`Posted (${edges.length} edges)`);
-      } catch (err) {
-        ping('Error');
-        mermaidEl.textContent = 'Error: ' + err;
-        svg.innerHTML = '';
-      }
-    }
-
     connectBtn.onclick = connectSse;
-    runBtn.onclick = postGraph;
     connectSse();
   </script>
-</body>
-</html>
-"#,
-    )
+        "##,
+    ))
 }
 
 #[derive(Clone, Debug)]
 pub struct ScanStore {
-    inner: std::sync::Arc<Mutex<VecDeque<ScanFindingRecord>>>,
-    runs: std::sync::Arc<Mutex<VecDeque<ScanRunSummary>>>,
-    watch: std::sync::Arc<tokio::sync::watch::Sender<Vec<Vulnerability>>>,
+    // Map scan_id -> Envelope
+    envelopes: Arc<Mutex<HashMap<String, ScanEnvelopeV1>>>,
+    // Ordered summaries for list_runs
+    runs: Arc<Mutex<VecDeque<ScanRunSummary>>>,
+    // Notifications
+    watch: Arc<tokio::sync::watch::Sender<Vec<Vulnerability>>>,
     persist_path: Option<PathBuf>,
-    persist_lock: std::sync::Arc<Mutex<()>>,
+    persist_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ScanRunSummary {
+    pub scan_id: String,
+    pub ts_ms: u64,
+    pub source: String,
+    pub findings_count: usize,
+    // M1: Add more metadata
+    #[serde(default)]
+    pub engine: String,
+    #[serde(default)]
+    pub used_fallback: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct ScanFindingRecord {
+    pub scan_id: String,
+    pub ts_ms: u64,
+    pub seq: u32,
+    pub finding: Vulnerability,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ScanPersistLine {
+    // Legacy format support if needed, but for M1 we switch to Envelopes
+    V1(PersistedScan),
+    // We might encounter old lines if we don't migrate, but for simplicity we assume V1 or ignore errors
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LegacyScanPersistLine {
+    Run(ScanRunSummary),
+    Finding(ScanFindingRecord),
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedScan {
+    scan_id: String,
+    ts_ms: u64,
+    source: String,
+    envelope: ScanEnvelopeV1,
 }
 
 impl ScanStore {
     pub fn new() -> Self {
+        Self::with_persistence(None)
+    }
+
+    pub fn with_persistence(persist_path: Option<PathBuf>) -> Self {
         let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
         Self {
-            inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
-            runs: std::sync::Arc::new(Mutex::new(VecDeque::new())),
-            watch: std::sync::Arc::new(tx),
-            persist_path: None,
-            persist_lock: std::sync::Arc::new(Mutex::new(())),
+            envelopes: Arc::new(Mutex::new(HashMap::new())),
+            runs: Arc::new(Mutex::new(VecDeque::new())),
+            watch: Arc::new(tx),
+            persist_path,
+            persist_lock: Arc::new(Mutex::new(())),
         }
     }
 
-    pub fn with_persistence(path: Option<PathBuf>) -> Self {
-        let (tx, _rx) = tokio::sync::watch::channel(Vec::new());
-        Self {
-            inner: std::sync::Arc::new(Mutex::new(VecDeque::new())),
-            runs: std::sync::Arc::new(Mutex::new(VecDeque::new())),
-            watch: std::sync::Arc::new(tx),
-            persist_path: path,
-            persist_lock: std::sync::Arc::new(Mutex::new(())),
-        }
-    }
-
+    /// Ingests a raw list of vulnerabilities (Legacy support)
     pub async fn append(&self, findings: Vec<Vulnerability>) {
         self.append_with_source(findings, "unknown").await;
     }
 
+    /// Ingests a raw list with source (Legacy support)
     pub async fn append_with_source(&self, findings: Vec<Vulnerability>, source: &str) {
+        // Wrap in default envelope
+        let env = ScanEnvelopeV1::new(
+            "legacy".to_string(), // engine
+            false,                // fallback
+            None,                 // reason
+            false,                // remote
+            vec![],               // warnings
+            vec![],               // suppressed
+            findings,
+        );
+        self.ingest_envelope(env, source).await;
+    }
+    pub async fn ingest_envelope(&self, env: ScanEnvelopeV1, source: &str) {
         let ts_ms = now_ms();
         let scan_id = new_scan_id(ts_ms);
+
         let run = ScanRunSummary {
             scan_id: scan_id.clone(),
             ts_ms,
             source: source.to_string(),
-            findings_count: findings.len(),
+            findings_count: env.findings.len(),
+            engine: env.engine.clone(),
+            used_fallback: env.used_fallback,
         };
 
-        let mut to_persist: Vec<ScanFindingRecord> = Vec::with_capacity(findings.len());
-        let mut latest_run_snapshot: Vec<Vulnerability> = Vec::with_capacity(findings.len());
+        let persist_obj = PersistedScan {
+            scan_id: scan_id.clone(),
+            ts_ms,
+            source: source.to_string(),
+            envelope: env.clone(),
+        };
+
+        // Update in-memory state
         {
-            let mut guard = self.inner.lock().await;
-            for (idx, finding) in findings.into_iter().enumerate() {
-                let record =
-                    ScanFindingRecord { scan_id: scan_id.clone(), ts_ms, seq: idx as u32, finding };
-                latest_run_snapshot.push(record.finding.clone());
-                to_persist.push(record.clone());
-                guard.push_back(record);
-            }
-            // 可选：限制存储大小
-            const MAX_ITEMS: usize = 2000;
-            while guard.len() > MAX_ITEMS {
-                guard.pop_front();
-            }
+            let mut envs = self.envelopes.lock().await;
+            envs.insert(scan_id.clone(), env.clone());
         }
 
-        // SSE: 只推送最新一次 scan run 的结果，避免旧结果长期“粘住”在 latest 视图里。
-        let _ = self.watch.send(latest_run_snapshot);
-
         {
-            let mut guard = self.runs.lock().await;
-            guard.push_back(run.clone());
+            let mut runs = self.runs.lock().await;
+            runs.push_back(run.clone());
             const MAX_RUNS: usize = 200;
-            while guard.len() > MAX_RUNS {
-                guard.pop_front();
+            if runs.len() > MAX_RUNS {
+                if let Some(removed) = runs.pop_front() {
+                    let mut envs = self.envelopes.lock().await;
+                    envs.remove(&removed.scan_id);
+                }
             }
         }
+
+        let _ = self.watch.send(env.findings.clone());
 
         if let Some(path) = self.persist_path.clone() {
             let _lock = self.persist_lock.lock().await;
-
-            let mut lines = Vec::with_capacity(1 + to_persist.len());
-            if let Ok(encoded) = serde_json::to_vec(&ScanPersistLine::Run(run)) {
-                lines.push(encoded);
+            if let Ok(encoded) = serde_json::to_vec(&ScanPersistLine::V1(persist_obj)) {
+                let _ = append_line(&path, &encoded).await;
             }
-            for record in &to_persist {
-                if let Ok(encoded) = serde_json::to_vec(&ScanPersistLine::Finding(record.clone())) {
-                    lines.push(encoded);
+        }
+    }
+}
+
+// ... existing impl Default ...
+
+// ... existing Guard/Arch/etc ...
+
+// Add this helper function
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while !bytes.is_empty() && bytes[0].is_ascii_whitespace() {
+        bytes = &bytes[1..];
+    }
+    while !bytes.is_empty() && bytes[bytes.len() - 1].is_ascii_whitespace() {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+async fn read_persisted_scan_lines_v1(path: &Path) -> std::io::Result<Vec<PersistedScan>> {
+    let mut out = Vec::new();
+    if !path.exists() {
+        return Ok(out);
+    }
+    let content = tokio::fs::read(path).await?;
+    let mut legacy_runs: HashMap<String, ScanRunSummary> = HashMap::new();
+    let mut legacy_findings: HashMap<String, Vec<ScanFindingRecord>> = HashMap::new();
+    let mut legacy_vulns: Vec<Vulnerability> = Vec::new();
+
+    for raw in content.split(|b| *b == b'\n') {
+        let line = trim_ascii_whitespace(raw);
+        if line.is_empty() {
+            continue;
+        }
+
+        // New format (current implementation): {"V1": { scan_id, ts_ms, source, envelope }}
+        if let Ok(ScanPersistLine::V1(p)) = serde_json::from_slice::<ScanPersistLine>(line) {
+            out.push(p);
+            continue;
+        }
+
+        // Some environments may have written PersistedScan directly (allow it).
+        if let Ok(p) = serde_json::from_slice::<PersistedScan>(line) {
+            out.push(p);
+            continue;
+        }
+
+        // Legacy format: {"type":"run",...} / {"type":"finding",...}
+        if let Ok(v) = serde_json::from_slice::<LegacyScanPersistLine>(line) {
+            match v {
+                LegacyScanPersistLine::Run(run) => {
+                    legacy_runs.insert(run.scan_id.clone(), run);
+                }
+                LegacyScanPersistLine::Finding(rec) => {
+                    legacy_findings
+                        .entry(rec.scan_id.clone())
+                        .or_default()
+                        .push(rec);
                 }
             }
-            let _ = append_jsonl_batch(&path, &lines).await;
+            continue;
+        }
+
+        // Legacy: raw Vulnerability JSON line (treated as a single run)
+        if let Ok(v) = serde_json::from_slice::<Vulnerability>(line) {
+            legacy_vulns.push(v);
+            continue;
+        }
+
+        warn!("Skip corrupted persisted scan line: {}", String::from_utf8_lossy(line));
+    }
+
+    // Upgrade legacy run/finding records into PersistedScan entries.
+    if !(legacy_runs.is_empty() && legacy_findings.is_empty()) {
+        let mut scan_ids: HashSet<String> = HashSet::new();
+        scan_ids.extend(legacy_runs.keys().cloned());
+        scan_ids.extend(legacy_findings.keys().cloned());
+
+        for scan_id in scan_ids {
+            let run = legacy_runs.get(&scan_id);
+            let mut records = legacy_findings.remove(&scan_id).unwrap_or_default();
+            records.sort_by(|a, b| a.seq.cmp(&b.seq));
+
+            let max_ts_ms = records.iter().map(|r| r.ts_ms).max().unwrap_or(0);
+            let ts_ms = run.map(|r| r.ts_ms).unwrap_or(max_ts_ms);
+            let source = run
+                .map(|r| r.source.clone())
+                .unwrap_or_else(|| "legacy".to_string());
+            let engine = run
+                .map(|r| {
+                    if r.engine.trim().is_empty() { "legacy".to_string() } else { r.engine.clone() }
+                })
+                .unwrap_or_else(|| "legacy".to_string());
+            let used_fallback = run.map(|r| r.used_fallback).unwrap_or(false);
+            let findings: Vec<Vulnerability> = records.into_iter().map(|r| r.finding).collect();
+
+            let envelope = ScanEnvelopeV1::new(
+                engine,
+                used_fallback,
+                None,
+                false,
+                Vec::new(),
+                Vec::new(),
+                findings,
+            );
+
+            out.push(PersistedScan { scan_id, ts_ms, source, envelope });
         }
     }
 
-    pub async fn list(&self) -> Vec<Vulnerability> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
+    if !legacy_vulns.is_empty() {
+        let envelope = ScanEnvelopeV1::new(
+            "legacy".to_string(),
+            false,
+            None,
+            false,
+            Vec::new(),
+            Vec::new(),
+            legacy_vulns,
+        );
+        out.push(PersistedScan {
+            scan_id: "legacy".to_string(),
+            ts_ms: 0,
+            source: "legacy".to_string(),
+            envelope,
+        });
+    }
 
+    out.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms));
+    Ok(out)
+}
+
+impl ScanStore {
+    // List latest findings (for /scan/results default view)
+    pub async fn list(&self) -> Vec<Vulnerability> {
+        let runs = self.runs.lock().await;
+        if let Some(last) = runs.back() {
+            let envs = self.envelopes.lock().await;
+            if let Some(env) = envs.get(&last.scan_id) {
+                return env.findings.clone();
+            }
+        }
+        // Fallback to disk if memory empty
         if let Some(path) = &self.persist_path {
-            for record in read_persisted_scan_history(path).await {
-                let v = record.finding;
-                let key = (v.id.clone(), v.location.file.clone(), v.location.line);
-                if seen.insert(key) {
-                    out.push(v);
+            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
+                if let Some(last_line) = lines.last() {
+                    return last_line.envelope.findings.clone();
                 }
             }
         }
+        Vec::new()
+    }
 
-        let guard = self.inner.lock().await;
-        for record in guard.iter() {
-            let v = &record.finding;
-            let key = (v.id.clone(), v.location.file.clone(), v.location.line);
-            if seen.insert(key) {
-                out.push(v.clone());
+    // Get full run metadata
+    pub async fn get_run(&self, scan_id: &str) -> Option<ScanEnvelopeV1> {
+        let envs = self.envelopes.lock().await;
+        if let Some(env) = envs.get(scan_id) {
+            return Some(env.clone());
+        }
+        // Try disk
+        if let Some(path) = &self.persist_path {
+            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
+                for line in lines {
+                    if line.scan_id == scan_id {
+                        return Some(line.envelope);
+                    }
+                }
             }
         }
-
-        out
+        None
     }
 
     pub async fn latest_run_findings(&self) -> Vec<Vulnerability> {
-        let runs = self.list_runs().await;
-        let Some(latest) = runs.first() else {
-            return Vec::new();
-        };
-
-        let mut records: Vec<ScanFindingRecord> = self
-            .list_history()
-            .await
-            .into_iter()
-            .filter(|r| r.scan_id == latest.scan_id)
-            .collect();
-        records.sort_by(|a, b| a.seq.cmp(&b.seq));
-        records.into_iter().map(|r| r.finding).collect()
+        self.list().await
     }
 
-    async fn list_history(&self) -> Vec<ScanFindingRecord> {
+    pub async fn get_latest_run_summary(&self) -> Option<ScanRunSummary> {
+        self.list_runs().await.into_iter().next()
+    }
+
+    /// Returns flattened findings for history view.
+    /// Note: This reconstructs the legacy "Sequence" view by iterating findings in an envelope.
+    pub async fn list_history(&self) -> Vec<ScanFindingRecord> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
 
+        // 1. From Disk (V1 format)
         if let Some(path) = &self.persist_path {
-            for record in read_persisted_scan_history(path).await {
-                let key = history_key(&record);
-                if seen.insert(key) {
-                    out.push(record);
+            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
+                for line in lines {
+                    for (idx, finding) in line.envelope.findings.iter().enumerate() {
+                        let rec = ScanFindingRecord {
+                            scan_id: line.scan_id.clone(),
+                            ts_ms: line.ts_ms,
+                            seq: idx as u32,
+                            finding: finding.clone(),
+                        };
+                        let key = history_key(&rec);
+                        if seen.insert(key) {
+                            out.push(rec);
+                        }
+                    }
                 }
             }
         }
 
-        let guard = self.inner.lock().await;
-        for record in guard.iter() {
-            let key = history_key(record);
-            if seen.insert(key) {
-                out.push(record.clone());
+        // 2. From Memory
+        let runs_guard = self.runs.lock().await;
+        // We iterate runs in reverse (newest first) to prioritize newer duplicates?
+        // Actually history view usually wants all uniques.
+        let envs_guard = self.envelopes.lock().await;
+
+        for run in runs_guard.iter() {
+            if let Some(env) = envs_guard.get(&run.scan_id) {
+                for (idx, finding) in env.findings.iter().enumerate() {
+                    let rec = ScanFindingRecord {
+                        scan_id: run.scan_id.clone(),
+                        ts_ms: run.ts_ms,
+                        seq: idx as u32,
+                        finding: finding.clone(),
+                    };
+                    let key = history_key(&rec);
+                    if seen.insert(key) {
+                        out.push(rec);
+                    }
+                }
             }
         }
 
@@ -1186,49 +1477,32 @@ impl ScanStore {
         out
     }
 
-    async fn list_runs(&self) -> Vec<ScanRunSummary> {
+    pub async fn list_runs(&self) -> Vec<ScanRunSummary> {
         let mut runs = HashMap::<String, ScanRunSummary>::new();
-        let mut counts = HashMap::<String, usize>::new();
-        let mut min_ts = HashMap::<String, u64>::new();
 
+        // 1. From Disk
         if let Some(path) = &self.persist_path {
-            for line in read_persisted_scan_lines(path).await {
-                match line {
-                    ScanPersistLine::Run(run) => {
-                        runs.insert(run.scan_id.clone(), run);
-                    }
-                    ScanPersistLine::Finding(rec) => {
-                        *counts.entry(rec.scan_id.clone()).or_insert(0) += 1;
-                        min_ts
-                            .entry(rec.scan_id.clone())
-                            .and_modify(|v| *v = (*v).min(rec.ts_ms))
-                            .or_insert(rec.ts_ms);
-                    }
+            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
+                for line in lines {
+                    runs.insert(
+                        line.scan_id.clone(),
+                        ScanRunSummary {
+                            scan_id: line.scan_id,
+                            ts_ms: line.ts_ms,
+                            source: line.source,
+                            findings_count: line.envelope.findings.len(),
+                            engine: line.envelope.engine,
+                            used_fallback: line.envelope.used_fallback,
+                        },
+                    );
                 }
             }
         }
 
+        // 2. From Memory (overwrites disk if duplicates, which is correct as memory is latest)
         let guard = self.runs.lock().await;
         for run in guard.iter() {
-            runs.entry(run.scan_id.clone())
-                .or_insert_with(|| run.clone());
-        }
-
-        for (scan_id, count) in counts {
-            let entry = runs
-                .entry(scan_id.clone())
-                .or_insert_with(|| ScanRunSummary {
-                    scan_id: scan_id.clone(),
-                    ts_ms: min_ts.get(&scan_id).copied().unwrap_or(0),
-                    source: "unknown".to_string(),
-                    findings_count: 0,
-                });
-            if entry.findings_count == 0 {
-                entry.findings_count = count;
-            }
-            if entry.ts_ms == 0 {
-                entry.ts_ms = min_ts.get(&scan_id).copied().unwrap_or(0);
-            }
+            runs.insert(run.scan_id.clone(), run.clone());
         }
 
         let mut out: Vec<ScanRunSummary> = runs.into_values().collect();
@@ -1523,28 +1797,14 @@ async fn arch_events(
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-async fn guard_dashboard() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>GitAI Guard Dashboard</title>
-  <style>
-    :root { color-scheme: light; --bg:#0f172a; --card:#111827; --text:#e5e7eb; --muted:#94a3b8; --accent:#a78bfa; }
-    body { margin:0; font-family:"Inter",system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
-    header { padding:20px 24px; display:flex; align-items:center; justify-content:space-between; background:rgba(255,255,255,0.03); position:sticky; top:0; }
-    h2 { margin:0; font-size:20px; letter-spacing:0.3px; }
-    .pill { padding:6px 12px; border-radius:999px; background:rgba(167,139,250,0.12); color:var(--accent); font-weight:700; font-size:12px; text-transform:uppercase; letter-spacing:0.4px; }
-    main { padding:20px 24px 40px; display:grid; grid-template-columns: 2.2fr 1.3fr; gap:16px; align-items:start; }
-    .panel { background:var(--card); border:1px solid rgba(255,255,255,0.06); border-radius:14px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,0.3); }
+async fn guard_dashboard() -> Html<String> {
+    Html(render_layout(
+        "Guard",
+        "Guard",
+        r#"
     .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-    input { background:#0b1220; color:var(--text); border:1px solid rgba(255,255,255,0.08); border-radius:10px; padding:10px 12px; min-width:260px; }
-    button { padding:10px 12px; border:none; border-radius:10px; background:var(--accent); color:#0b1220; font-weight:800; cursor:pointer; }
-    button:hover { opacity:0.9; }
-    .muted { color:var(--muted); font-size:12px; }
     .list { display:grid; gap:10px; margin-top:12px; }
-    .card { padding:12px; border-radius:12px; border:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.03); cursor:pointer; }
+    .card { padding:12px; border-radius:12px; border:1px solid rgba(255,255,255,0.08); background:rgba(255,255,255,0.03); cursor:pointer; transition: border-color .2s ease; }
     .card:hover { border-color: rgba(167,139,250,0.5); }
     .title { display:flex; justify-content:space-between; gap:10px; }
     .tag { padding:3px 8px; border-radius:999px; font-size:12px; background:rgba(148,163,184,0.14); color:var(--text); }
@@ -1564,20 +1824,14 @@ async fn guard_dashboard() -> Html<&'static str> {
     .sev.medium { background:rgba(245,158,11,0.12); color:#f59e0b; }
     .sev.low { background:rgba(34,197,94,0.12); color:#22c55e; }
     pre { margin:0; white-space:pre-wrap; word-break:break-word; font-size:12px; line-height:1.5; color:#cbd5e1; }
-    #toast { position:fixed; bottom:18px; right:18px; background:rgba(17,24,39,0.92); border:1px solid rgba(255,255,255,0.08); padding:10px 12px; border-radius:12px; opacity:0; transition:opacity 0.2s ease; }
-    #toast.show { opacity:1; }
-  </style>
-</head>
-<body>
-  <header>
-    <h2>GitAI Guard Dashboard</h2>
-    <span class="pill">/guard</span>
-  </header>
-  <main>
+    body main { display:grid; grid-template-columns: 2.2fr 1.3fr; gap:16px; align-items:start; }
+    @media (max-width: 1000px) { body main { grid-template-columns: 1fr; } }
+        "#,
+        r##"
     <section class="panel">
       <div class="row">
-        <input id="auth" placeholder="auth token (optional, for /guard/results)" />
-        <button id="reload">Reload</button>
+        <input id="auth" placeholder="auth token (optional)" class="form-input" />
+        <button id="reload" class="btn">Reload</button>
         <span class="muted">GET /guard/results · POST /guard/ingest · SSE /guard/events</span>
       </div>
       <div id="list" class="list"></div>
@@ -1588,16 +1842,15 @@ async fn guard_dashboard() -> Html<&'static str> {
       <div class="muted" style="margin:14px 0 10px;">Raw JSON</div>
       <pre id="detail">No report yet.</pre>
     </section>
-  </main>
-  <div id="toast"></div>
-  <script>
+    <div id="toast" class="toast"></div>
+    <script>
     const authEl = document.getElementById('auth');
     const listEl = document.getElementById('list');
     const detailEl = document.getElementById('detail');
     const summaryEl = document.getElementById('summary');
     const toast = document.getElementById('toast');
     const reloadBtn = document.getElementById('reload');
-
+    
     const params = new URLSearchParams(location.search);
     authEl.value = params.get('auth') || '';
 
@@ -1811,369 +2064,740 @@ async fn guard_dashboard() -> Html<&'static str> {
       } catch (_) {}
     };
   </script>
-</body>
-</html>
-"#,
-    )
+        "##,
+    ))
 }
 
-async fn scan_dashboard() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>GitAI Scan Dashboard</title>
-  <style>
-    :root {
-      color-scheme: light;
-      --bg: #0f172a;
-      --card: #111827;
-      --text: #e5e7eb;
-      --accent: #22d3ee;
-      --muted: #94a3b8;
-      --high: #ef4444;
-      --med: #f59e0b;
-      --low: #22c55e;
-    }
-    body { margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
-    header { padding: 20px 24px; display: flex; align-items: center; justify-content: space-between; background: rgba(255,255,255,0.03); backdrop-filter: blur(6px); position: sticky; top: 0; }
-    h2 { margin: 0; font-size: 20px; letter-spacing: 0.3px; }
-    .pill { padding: 6px 12px; border-radius: 999px; background: rgba(34,211,238,0.12); color: var(--accent); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
-    main { padding: 20px 24px 40px; display: grid; grid-template-columns: 3fr 1.2fr; gap: 16px; align-items: start; }
-    .panel { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); }
+async fn scan_dashboard() -> Html<String> {
+    Html(render_layout(
+        "Scan",
+        "Scan",
+        r#"
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
     .card { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 14px; padding: 14px 16px; box-shadow: 0 10px 30px rgba(0,0,0,0.3); cursor: pointer; transition: border-color .2s ease; }
     .card:hover { border-color: rgba(34,211,238,0.3); }
+    .card.active { border-color: var(--accent); background: rgba(34,211,238,0.03); }
     .meta { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
     .title { font-weight: 700; margin: 0 0 6px; font-size: 15px; }
     .sev { padding: 4px 10px; border-radius: 10px; font-weight: 700; font-size: 12px; }
     .sev.High { background: rgba(239,68,68,0.12); color: var(--high); }
     .sev.Medium { background: rgba(245,158,11,0.12); color: var(--med); }
     .sev.Low { background: rgba(34,197,94,0.12); color: var(--low); }
-    .muted { color: var(--muted); font-size: 12px; }
-    .toast { position: fixed; bottom: 18px; right: 18px; background: #111827; color: var(--text); padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.06); box-shadow: 0 10px 30px rgba(0,0,0,0.35); opacity: 0; transform: translateY(10px); transition: all .3s ease; }
-    .toast.show { opacity: 1; transform: translateY(0); }
     .filters { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    .filters input, .filters select { background: #0b1220; color: var(--text); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 8px 10px; font-size: 13px; min-width: 150px; }
-	    .btn { background: rgba(34,211,238,0.12); color: var(--accent); border: 1px solid rgba(34,211,238,0.3); border-radius: 10px; padding: 8px 12px; cursor: pointer; font-weight: 700; }
-	    .btn:hover { background: rgba(34,211,238,0.18); }
-	    .detail h3 { margin: 0 0 8px; }
-	    .detail .section { margin-bottom: 10px; }
-	    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5; color: #cbd5e1; }
-	    .empty { color: var(--muted); text-align: center; padding: 20px 0; }
-	  </style>
-</head>
-<body>
-  <header>
-    <h2>Live Scan Results</h2>
-    <span class="pill">SSE feed</span>
-  </header>
-  <main>
-		    <section>
-		      <div class="panel" style="margin-bottom:12px;">
-		        <div class="filters">
-		          <input id="auth" placeholder="auth token (optional)" />
-		          <select id="view">
-		            <option value="latest">View: Latest run</option>
-		            <option value="history">View: History (by run)</option>
-		          </select>
-		          <select id="run" style="display:none; min-width:240px;"></select>
-		          <select id="sev">
-		            <option value="">Severity: Any</option>
-		            <option value="High">High</option>
-		            <option value="Medium">Medium</option>
-	            <option value="Low">Low</option>
-	          </select>
-          <input id="pathFilter" placeholder="Path contains" />
-          <input id="qFilter" placeholder="Search title/desc/id" />
-          <button class="btn" id="refresh">Refresh</button>
+    .detail h3 { margin: 0 0 8px; }
+    .detail .section { margin-bottom: 15px; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-size: 12px; line-height: 1.5; color: #cbd5e1; background: rgba(0,0,0,0.2); padding: 8px; border-radius: 6px; }
+    .empty { color: var(--muted); text-align: center; padding: 20px 0; }
+    .actions { display: flex; gap: 8px; margin-bottom: 12px; }
+    body main { display: grid; grid-template-columns: 3fr 1.2fr; gap: 24px; align-items: start; max-width: 1600px; }
+    @media (max-width: 1000px) { body main { grid-template-columns: 1fr; } }
+        "#,
+        r##"
+      <section>
+        <div class="panel" style="margin-bottom:16px;">
+          <div class="filters">
+            <input id="auth" placeholder="auth token" class="form-input" style="width:120px;" />
+            <select id="view">
+              <option value="latest">View: Latest run</option>
+              <option value="history">View: All History</option>
+              <option value="compare">View: Compare Runs</option>
+            </select>
+            <select id="sev">
+              <option value="">Filter: Any Severity</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+            <select id="sort">
+              <option value="sev_asc">Sort: Severity (High→Low)</option>
+              <option value="sev_desc">Sort: Severity (Low→High)</option>
+              <option value="file">Sort: File</option>
+              <option value="newest">Sort: Newest</option>
+            </select>
+            <input id="pathFilter" placeholder="Path contains" style="width:140px;" />
+            <input id="qFilter" placeholder="Search..." style="width:140px;" />
+            <button class="btn" id="refresh">Refresh</button>
+          </div>
+          <div class="actions" style="margin-top:8px; display:flex; gap:8px; align-items:center;">
+             <span class="muted" style="font-size:12px;">Export:</span>
+             <button class="btn outline" style="padding:4px 8px; font-size:12px;" onclick="exportJSON()">JSON</button>
+             <button class="btn outline" style="padding:4px 8px; font-size:12px;" onclick="exportMarkdown()">Markdown</button>
+          </div>
+          <div id="run-bar" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border); display:none; align-items:center; gap:16px; font-size:13px;">
+             <div style="display:flex; align-items:center; gap:6px;">
+                <span class="muted">Run:</span>
+                <select id="run-select" style="min-width:240px; background:rgba(0,0,0,0.2);"></select>
+             </div>
+             <div id="run-meta-info" style="display:flex; gap:16px; color:var(--text); align-items:center;"></div>
+          </div>
+          <div id="compare-bar" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border); display:none; align-items:center; gap:16px; font-size:13px;">
+             <div style="display:flex; align-items:center; gap:6px;">
+                <span class="muted">Base:</span>
+                <select id="base-run" style="min-width:200px; background:rgba(0,0,0,0.2);"></select>
+             </div>
+             <div style="display:flex; align-items:center; gap:6px;">
+                <span class="muted">Head:</span>
+                <select id="head-run" style="min-width:200px; background:rgba(0,0,0,0.2);"></select>
+             </div>
+             <button class="btn" id="do-compare">Compare</button>
+             <div id="compare-meta" style="color:var(--text);"></div>
+          </div>
         </div>
-      </div>
-      <div id="list" class="grid"></div>
-      <div id="empty" class="empty" style="display:none;">暂无数据</div>
-	    </section>
-	    <aside class="panel detail" id="detail">
-	      <div class="filters" style="justify-content:space-between;">
-	        <h3 style="margin:0;">详情</h3>
-	        <button class="btn" id="aiFix">AI 修复建议</button>
-	      </div>
-	      <div id="detail-body" class="muted section">点击左侧卡片查看详情</div>
-	      <div class="section">
-	        <div class="muted" style="margin-bottom:6px;">Code snippet (from repo root)</div>
-	        <pre id="code-snippet">N/A</pre>
-	      </div>
-	      <div class="section">
-	        <div class="muted" style="margin-bottom:6px;">AI prompt (suggest_fix)</div>
-	        <pre id="ai-prompt">点击「AI 修复建议」生成提示词</pre>
-	      </div>
-	    </aside>
-	  </main>
-	  <div id="toast" class="toast">Connected to /scan/events</div>
-	  <script>
-		    const toast = document.getElementById('toast');
-		    const list = document.getElementById('list');
-		    const detail = document.getElementById('detail-body');
-		    const authEl = document.getElementById('auth');
-		    const viewEl = document.getElementById('view');
-		    const runEl = document.getElementById('run');
-		    const aiBtn = document.getElementById('aiFix');
-		    const snippetEl = document.getElementById('code-snippet');
-		    const aiPromptEl = document.getElementById('ai-prompt');
-		    const empty = document.getElementById('empty');
-		    const state = { data: [], filtered: [], selected: null, runs: [] };
-		
-		    document.getElementById('refresh').onclick = loadResults;
-		    viewEl.onchange = () => { onViewChanged(); };
-		    runEl.onchange = loadResults;
-		    document.getElementById('sev').onchange = applyFilters;
-		    document.getElementById('pathFilter').oninput = debounce(applyFilters, 200);
-		    document.getElementById('qFilter').oninput = debounce(applyFilters, 200);
-		    aiBtn.onclick = suggestFix;
-		
-		    const urlParams = new URLSearchParams(location.search);
-		    authEl.value = urlParams.get('auth') || '';
-		    viewEl.value = urlParams.get('view') || 'latest';
-		    let runFromUrl = urlParams.get('run') || '';
-		    let runFromUrlUsed = false;
-		
-		    connectSSE();
-		    onViewChanged();
+        <div id="list" class="grid"></div>
+        <div id="empty" class="empty" style="display:none;">暂无数据</div>
+      </section>
+      
+      <aside class="panel detail" id="detail">
+        <div class="filters" style="justify-content:space-between; margin-bottom:12px;">
+          <h3 style="margin:0;">详情</h3>
+          <button class="btn" id="aiFix">AI 修复建议</button>
+        </div>
+        <div class="actions" style="flex-wrap:wrap; gap:8px;">
+            <button class="btn outline" onclick="copy('loc')">Copy Loc</button>
+            <button class="btn outline" onclick="copy('remed')">Copy Fix</button>
+            <button class="btn outline" onclick="copy('prompt')">Copy Prompt</button>
+            <button class="btn outline" onclick="generateIgnore()">Ignore Rule</button>
+        </div>
+        <div class="actions" style="margin-bottom:12px; display:flex; gap:8px; align-items:center;">
+            <span class="muted" style="font-size:12px">Status:</span>
+            <select id="disposition" class="form-input" style="padding:4px; font-size:12px;" onchange="updateDisposition(this.value)">
+                <option value="Open">Open</option>
+                <option value="False Positive">False Positive</option>
+                <option value="Accepted Risk">Accepted Risk</option>
+            </select>
+        </div>
+        <div id="detail-body" class="muted section">点击左侧卡片查看详情</div>
+        <div class="section">
+          <div class="muted" style="margin-bottom:6px;">Code snippet</div>
+          <pre id="code-snippet">N/A</pre>
+        </div>
+        <div class="section">
+          <div class="muted" style="margin-bottom:6px;">AI prompt</div>
+          <pre id="ai-prompt">点击「AI 修复建议」生成提示词</pre>
+        </div>
+      </aside>
+      
+      <div id="toast" class="toast">Connected to /scan/events</div>
+      
+      <script>
+            const toast = document.getElementById('toast');
+            const list = document.getElementById('list');
+            const detail = document.getElementById('detail-body');
+            const authEl = document.getElementById('auth');
+            const viewEl = document.getElementById('view');
+            const runSelectEl = document.getElementById('run-select');
+            const runBarEl = document.getElementById('run-bar');
+            const runMetaEl = document.getElementById('run-meta-info');
+            const compareBarEl = document.getElementById('compare-bar');
+            const baseRunEl = document.getElementById('base-run');
+            const headRunEl = document.getElementById('head-run');
+            const compareBtn = document.getElementById('do-compare');
+            const compareMetaEl = document.getElementById('compare-meta');
+            const sevEl = document.getElementById('sev');
+            const sortEl = document.getElementById('sort');
+            const pathEl = document.getElementById('pathFilter');
+            const qEl = document.getElementById('qFilter');
+            const aiBtn = document.getElementById('aiFix');
+            const snippetEl = document.getElementById('code-snippet');
+            const aiPromptEl = document.getElementById('ai-prompt');
+            const dispositionEl = document.getElementById('disposition');
+            const empty = document.getElementById('empty');
+            const state = { data: [], filtered: [], selected: null, runs: [] };
+        
+            document.getElementById('refresh').onclick = loadResults;
+            viewEl.onchange = () => { syncState(); onViewChanged(); };
+            runSelectEl.onchange = () => {
+                syncState();
+                const id = (runSelectEl.value || '').trim();
+                if (id) loadSpecificRun(id);
+                else loadResults();
+            };
+            sevEl.onchange = () => { syncState(); applyFilters(); };
+            sortEl.onchange = () => { syncState(); applyFilters(); };
+            pathEl.oninput = debounce(() => { syncState(); applyFilters(); }, 200);
+            qEl.oninput = debounce(() => { syncState(); applyFilters(); }, 200);
+            authEl.onchange = () => {
+                const token = (authEl.value || '').trim();
+                if (token) {
+                    document.cookie = `gitai_token=${token}; path=/; max-age=31536000; SameSite=Strict`;
+                } else {
+                    document.cookie = `gitai_token=; path=/; max-age=0; SameSite=Strict`;
+                }
+                syncState();
+                onViewChanged();
+            };
+            aiBtn.onclick = suggestFix;
 
-	    function connectSSE() {
-	      const evtSource = new EventSource('/scan/events');
-	      evtSource.onmessage = (e) => {
-	        if (viewEl.value !== 'latest') return;
-	        const data = JSON.parse(e.data || '[]');
-	        state.data = data;
-	        applyFilters();
-	        ping('Updated results');
-      };
-	      evtSource.onerror = () => { console.warn('SSE connection lost'); ping('Connection lost'); };
-	    }
+            // Load state from URL or LocalStorage
+            loadState();
+        
+            connectSSE();
+            onViewChanged(); // Loads results
 
-		    async function onViewChanged() {
-		      const mode = viewEl.value;
-		      if (mode === 'history') {
-		        runEl.style.display = 'inline-block';
-		        await loadRuns();
-		        if (runFromUrl && !runFromUrlUsed) {
-		          runEl.value = runFromUrl;
-		          runFromUrlUsed = true;
-		        }
-		        if (!runEl.value && runEl.options.length) {
-		          runEl.value = runEl.options[0].value;
-		        }
-		      } else {
-		        runEl.style.display = 'none';
-		      }
-		      loadResults();
-		    }
+            function esc(s) {
+                return (s || '')
+                    .toString()
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
 
-		    async function loadRuns() {
-		      const params = new URLSearchParams();
-		      params.set('limit', '50');
-		      const auth = (authEl.value || '').trim();
-		      if (auth) params.set('auth', auth);
-		      const res = await fetch('/scan/runs?' + params.toString());
-		      const json = await res.json();
-		      if (!res.ok) {
-		        ping(json.error || 'Load runs failed');
-		        runEl.innerHTML = '';
-		        const opt = document.createElement('option');
-		        opt.value = '';
-		        opt.textContent = 'Load runs failed';
-		        runEl.appendChild(opt);
-		        return;
-		      }
-		      const runs = json.items || [];
-		      state.runs = runs;
-		      runEl.innerHTML = '';
-		      runs.forEach(r => {
-		        const opt = document.createElement('option');
-		        const date = r.ts_ms ? new Date(r.ts_ms).toLocaleString() : 'unknown time';
-		        opt.value = r.scan_id || '';
-		        opt.textContent = `${date} · ${r.scan_id} · ${r.source || 'unknown'} · ${r.findings_count || 0} findings`;
-		        runEl.appendChild(opt);
-		      });
-		      if (!runs.length) {
-		        const opt = document.createElement('option');
-		        opt.value = '';
-		        opt.textContent = 'No runs yet';
-		        runEl.appendChild(opt);
-		      }
-		    }
+            function normalizeSeverity(sev) {
+                const s = (sev || '').toString().trim().toLowerCase();
+                if (s === 'critical') return 'Critical';
+                if (s === 'high') return 'High';
+                if (s === 'medium') return 'Medium';
+                if (s === 'low') return 'Low';
+                return 'Info';
+            }
 
-		    async function loadResults() {
-		      const params = new URLSearchParams();
-		      params.set('limit', '200');
-		      const auth = (authEl.value || '').trim();
-	      if (auth) params.set('auth', auth);
-	      const sev = document.getElementById('sev').value;
-	      const path = document.getElementById('pathFilter').value;
-		      const q = document.getElementById('qFilter').value;
-		      if (sev) params.set('severity', sev);
-		      if (path) params.set('path', path);
-		      if (q) params.set('q', q);
+            function loadState() {
+                const p = new URLSearchParams(location.search);
+                const local = JSON.parse(localStorage.getItem('gitai_scan_state') || '{}');
+                
+                // Auth: URL -> Cookie -> Local
+                let token = p.get('auth');
+                if (token) {
+                     document.cookie = `gitai_token=${token}; path=/; max-age=31536000; SameSite=Strict`;
+                     // Clean URL
+                     p.delete('auth');
+                     const newUrl = location.pathname + (p.toString() ? '?' + p.toString() : '');
+                     history.replaceState({}, '', newUrl);
+                } else {
+                     const match = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
+                     if (match) token = match[2];
+                     else token = local.auth || '';
+                }
+                authEl.value = token;
 
-		      const mode = viewEl.value;
-		      let url = '/scan/results?' + params.toString();
-		      if (mode === 'history') {
-		        const scanId = (runEl.value || '').trim();
-		        if (scanId) params.set('scan_id', scanId);
-		        url = '/scan/history?' + params.toString();
-		      }
-		      const res = await fetch(url);
-		      const json = await res.json();
-		      if (!res.ok) {
-		        ping(json.error || 'Load failed');
-		        state.data = [];
-	        render([]);
-		        return;
-		      }
-		      state.data = json.items || [];
-		      applyFilters();
-		      ping(mode === 'history' ? 'Loaded run history' : 'Loaded latest run');
-		    }
+                viewEl.value = p.get('view') || local.view || 'latest';
+                sevEl.value = p.get('sev') || local.sev || '';
+                sortEl.value = p.get('sort') || local.sort || 'sev_asc';
+                pathEl.value = p.get('path') || local.path || '';
+                qEl.value = p.get('q') || local.q || '';
+                
+                if (p.get('run')) state.currentRunId = p.get('run');
+            }
 
-	    function applyFilters() {
-	      const sev = document.getElementById('sev').value.toLowerCase();
-	      const path = document.getElementById('pathFilter').value.toLowerCase();
-	      const q = document.getElementById('qFilter').value.toLowerCase();
-	      state.filtered = state.data.filter(item => {
-	        const f = unwrap(item);
-	        const sevOk = !sev || (f.severity || '').toLowerCase() === sev;
-	        const pathOk = !path || (f.location && f.location.file || '').toLowerCase().includes(path);
-	        const text = `${f.title||''} ${f.description||''} ${f.id||''}`.toLowerCase();
-	        const qOk = !q || text.includes(q);
-	        return sevOk && pathOk && qOk;
-	      });
-	      render(state.filtered);
-	    }
+            function syncState() {
+                const s = {
+                    auth: authEl.value,
+                    view: viewEl.value,
+                    sev: sevEl.value,
+                    sort: sortEl.value,
+                    path: pathEl.value,
+                    q: qEl.value
+                };
+                localStorage.setItem('gitai_scan_state', JSON.stringify(s));
+                
+                const url = new URL(location);
+                Object.entries(s).forEach(([k, v]) => {
+                    if (k === 'auth') return; // Secure: Don't put auth in URL
+                    if(v) url.searchParams.set(k, v);
+                    else url.searchParams.delete(k);
+                });
+                if (viewEl.value === 'latest' && runSelectEl.value) {
+                    url.searchParams.set('run', runSelectEl.value);
+                } else {
+                    url.searchParams.delete('run');
+                }
+                history.replaceState({}, '', url);
+            }
 
-	    function render(items) {
-	      list.innerHTML = '';
-	      if (!items.length) {
-	        empty.style.display = 'block';
-	        detail.innerHTML = '<span class="muted">无匹配结果</span>';
-	        return;
-	      } else {
-	        empty.style.display = 'none';
-	      }
-	      items.forEach(item => {
-	        const f = unwrap(item);
-	        const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
-	        const card = document.createElement('div');
-	        const sev = f.severity || 'Info';
-	        const stamp = item && item.ts_ms ? new Date(item.ts_ms).toLocaleString() : '';
-	        const run = item && item.scan_id ? item.scan_id : '';
-	        const extra = stamp && run ? `${stamp} · ${run}` : (stamp || run);
-	        card.className = 'card';
-	        card.innerHTML = `
-	          <div class="meta"><span class="sev ${sev}">${sev}</span><span>${loc}</span>${extra ? `<span>${extra}</span>` : ''}</div>
-	          <p class="title">${f.title || f.id}</p>
-	          <div class="muted">${f.description || ''}</div>
-	        `;
-	        card.onclick = () => showDetail(item);
-	        list.appendChild(card);
-	      });
-	      showDetail(items[0]);
-	    }
+            function connectSSE() {
+              const evtSource = new EventSource('/scan/events');
+              evtSource.onmessage = (e) => {
+                if (viewEl.value !== 'latest') return;
+                // Auto refresh if viewing latest
+                if (runSelectEl.value && state.runs.length && runSelectEl.value !== state.runs[0]?.scan_id) return;
+                loadResults();
+                ping('Updated results');
+              };
+              evtSource.onerror = () => { console.warn('SSE connection lost'); };
+            }
 
-		    function showDetail(item) {
-		      const f = unwrap(item);
-		      const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
-		      const stamp = item && item.ts_ms ? new Date(item.ts_ms).toLocaleString() : '';
-		      const run = item && item.scan_id ? item.scan_id : '';
-		      state.selected = item;
-		      snippetEl.textContent = 'N/A';
-		      aiPromptEl.textContent = '点击「AI 修复建议」生成提示词';
-		      detail.innerHTML = `
-		        <div class="section"><strong>${f.title || f.id}</strong></div>
-		        <div class="section muted">${loc}</div>
-		        ${run ? `<div class="section muted">Run: ${run}</div>` : ''}
-		        ${stamp ? `<div class="section muted">Seen: ${stamp}</div>` : ''}
-		        <div class="section">${f.description || 'No description'}</div>
-		        <div class="section"><span class="muted">Remediation:</span><br>${f.remediation || 'N/A'}</div>
-		        <div class="section muted">Severity: ${f.severity || 'Info'}</div>
-		      `;
-		    }
-		
-		    async function suggestFix() {
-		      if (!state.selected) {
-		        ping('No selection');
-		        return;
-		      }
-		      const vuln = unwrap(state.selected);
-		      const auth = (authEl.value || '').trim();
-		      const url = auth
-		        ? `/scan/suggest_fix?auth=${encodeURIComponent(auth)}`
-		        : '/scan/suggest_fix';
-	      aiPromptEl.textContent = 'Loading...';
-	      snippetEl.textContent = 'Loading...';
-	      try {
-		        const res = await fetch(url, {
-		          method: 'POST',
-		          headers: { 'content-type': 'application/json' },
-		          body: JSON.stringify({ vulnerability: vuln, context_lines: 4 }),
-		        });
-	        const json = await res.json();
-	        if (!res.ok) {
-	          aiPromptEl.textContent = `Error: ${json.error || res.statusText}`;
-	          snippetEl.textContent = 'N/A';
-	          ping('Error');
-	          return;
-	        }
-	        const payload = json.payload || {};
-	        if (json.ai_answer) {
-	            aiPromptEl.textContent = "=== AI Generated Fix ===\n\n" + json.ai_answer + "\n\n=== Prompt Used ===\n" + (payload.prompt || '');
-	        } else {
-	            aiPromptEl.textContent = payload.prompt || '(missing prompt)';
-	        }
-	        const snips = payload.code_snippets || {};
-	        const keys = Object.keys(snips);
-	        snippetEl.textContent = keys.length ? (snips[keys[0]] || 'N/A') : 'N/A';
-	        ping(json.ai_answer ? 'AI Answer Received' : 'Prompt Generated');
-	      } catch (e) {
-	        aiPromptEl.textContent = 'Error: ' + e;
-	        snippetEl.textContent = 'N/A';
-	        ping('Error');
-		      }
-		    }
+            async function onViewChanged() {
+              const mode = viewEl.value;
+              syncState();
+              
+              runBarEl.style.display = 'none';
+              compareBarEl.style.display = 'none';
+              
+              if (mode === 'latest') {
+                runBarEl.style.display = 'flex';
+                await loadRuns();
+                if (state.currentRunId) {
+                    runSelectEl.value = state.currentRunId;
+                    loadSpecificRun(state.currentRunId);
+                    state.currentRunId = null;
+                } else {
+                    loadResults();
+                }
+              } else if (mode === 'compare') {
+                compareBarEl.style.display = 'flex';
+                await loadRuns();
+                if (state.runs.length >= 2) {
+                   if (!baseRunEl.value) baseRunEl.value = state.runs[1].scan_id;
+                   if (!headRunEl.value) headRunEl.value = state.runs[0].scan_id;
+                }
+                state.data = []; // Clear until compare clicked
+                render([]);
+              } else {
+                loadHistory();
+              }
+            }
 
-		    function unwrap(item) {
-		      return item && item.finding ? item.finding : item;
-		    }
+            async function loadRuns() {
+              const params = new URLSearchParams({limit: '20'});
+              if (authEl.value) params.set('auth', authEl.value);
+              try {
+                  const res = await fetch('/scan/runs?' + params.toString());
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                      const msg = (json && json.error) ? json.error : (res.statusText || 'request failed');
+                      if (res.status === 401) throw new Error('Unauthorized: set auth token');
+                      throw new Error(msg);
+                  }
+                  state.runs = json.items || [];
+                  
+                  const fill = (sel) => {
+                      const val = sel.value;
+                      sel.innerHTML = '';
+                      state.runs.forEach(r => {
+                          const opt = document.createElement('option');
+                          opt.value = r.scan_id;
+                          opt.textContent = `${new Date(r.ts_ms).toLocaleString()} (${r.scan_id})`;
+                          sel.appendChild(opt);
+                      });
+                      if(val && state.runs.find(r => r.scan_id === val)) sel.value = val;
+                  };
+                  
+                  fill(runSelectEl);
+                  fill(baseRunEl);
+                  fill(headRunEl);
+                  if (!state.runs.length) ping('No runs yet (check SCAN_WEBHOOK_URL/SCAN_INGEST_TOKEN)');
+              } catch(e) {
+                  console.error(e);
+                  ping(String(e && e.message ? e.message : e || 'Load runs failed'));
+              }
+            }
 
-	    function mergeByKey(prev, incoming) {
-	      const map = new Map();
-	      prev.forEach(f => map.set(key(f), f));
-	      incoming.forEach(f => map.set(key(f), f));
-      return Array.from(map.values());
-    }
+            async function loadSpecificRun(scanId) {
+                if (!scanId) return;
+                const params = new URLSearchParams({scan_id: scanId});
+                if (authEl.value) params.set('auth', authEl.value);
+                state.runInfo = null;
+                
+                try {
+                    const res = await fetch('/scan/run?' + params.toString());
+                    const json = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        const msg = (json && json.error) ? json.error : (res.statusText || 'request failed');
+                        if (res.status === 401) throw new Error('Unauthorized: set auth token');
+                        throw new Error(msg);
+                    }
+                    
+                    state.data = json.findings || [];
+                    ping(`Loaded run ${scanId}`);
+                    applyFilters();
+                    
+                    const summary = {
+                        scan_id: scanId,
+                        engine: json.engine,
+                        used_fallback: json.used_fallback,
+                        msg: json.fallback_reason,
+                        // Timestamp not in envelope, try to find in runs
+                        ts_ms: state.runs.find(r => r.scan_id == scanId)?.ts_ms || 0
+                    };
+                    state.runInfo = summary;
+                    updateRunMeta(summary);
+                    
+                } catch(e) {
+                    ping(String(e && e.message ? e.message : e || 'Failed to load run'));
+                }
+            }
 
-    function key(f) {
-      return `${f.id || ''}-${f.location?.file || ''}-${f.location?.line || 0}`;
-    }
+            async function loadResults() {
+              const params = new URLSearchParams();
+              if (authEl.value) params.set('auth', authEl.value);
+              // Load all results (set a high limit to avoid pagination issues)
+              params.set('limit', '10000');
+              state.runInfo = null;
 
-    function ping(msg) {
-      toast.textContent = msg;
-      toast.classList.add('show');
-      setTimeout(() => toast.classList.remove('show'), 1800);
-    }
+              try {
+                  const res = await fetch('/scan/results?' + params.toString());
+                  const json = await res.json().catch(() => ({}));
+                  if (!res.ok) {
+                      const msg = (json && json.error) ? json.error : (res.statusText || 'request failed');
+                      if (res.status === 401) throw new Error('Unauthorized: set auth token');
+                      throw new Error(msg);
+                  }
+                  state.data = json.items || [];
+                  applyFilters();
+                  
+                  if (json.run_info) {
+                      state.runInfo = json.run_info;
+                      updateRunMeta(json.run_info);
+                      if(runSelectEl.options.length === 0) {
+                          const opt = document.createElement('option');
+                          opt.value = json.run_info.scan_id;
+                          opt.textContent = `${new Date(json.run_info.ts_ms).toLocaleString()} (Latest)`;
+                          runSelectEl.appendChild(opt);
+                      }
+                      runSelectEl.value = json.run_info.scan_id; 
+                  }
+                  if (!json.run_info && state.data.length === 0) {
+                      updateRunMeta({engine:'', used_fallback:false, msg:'', ts_ms:0});
+                      ping('No results yet (trigger scan_opengrep webhook)');
+                  } else {
+                      ping('Loaded latest run');
+                  }
+              } catch(e) {
+                  ping(String(e && e.message ? e.message : e || 'Load failed'));
+              }
+            }
+            
+            async function loadHistory() {
+                 const params = new URLSearchParams({limit: '500'});
+                 if (authEl.value) params.set('auth', authEl.value);
+                 state.runInfo = null;
+                 try {
+                     const res = await fetch('/scan/history?' + params.toString());
+                     const json = await res.json().catch(() => ({}));
+                     if (!res.ok) {
+                         const msg = (json && json.error) ? json.error : (res.statusText || 'request failed');
+                         if (res.status === 401) throw new Error('Unauthorized: set auth token');
+                         throw new Error(msg);
+                     }
+                     // Keep records
+                     state.data = json.items || [];
+                     applyFilters();
+                     ping('Loaded full history');
+                 } catch(e) { ping(String(e && e.message ? e.message : e || 'Load history failed')); }
+            }
 
-    function debounce(fn, delay) {
-      let t;
-      return () => {
-        clearTimeout(t);
-        t = setTimeout(fn, delay);
-      };
-    }
-  </script>
-</body>
-</html>
-"#,
-    )
+            function updateRunMeta(info) {
+                if (!info) {
+                    runMetaEl.innerHTML = '';
+                    return;
+                }
+                const engine = esc(info.engine || 'unknown');
+                const fallbackMsg = info.msg ? (': ' + esc(info.msg)) : '';
+                const warn = info.used_fallback
+                    ? `<span style="color:var(--med)">⚠️ Fallback used${fallbackMsg}</span>`
+                    : '';
+                runMetaEl.innerHTML = `
+                    <span class="pill" style="color:var(--text); background:rgba(255,255,255,0.1)">${engine}</span>
+                    ${warn}
+                    <span class="muted">${state.data.length} findings</span>
+                `;
+            }
+
+            function applyFilters() {
+              const sev = sevEl.value.toLowerCase();
+              const path = pathEl.value.toLowerCase();
+              const q = qEl.value.toLowerCase();
+              const sort = sortEl.value;
+              
+              state.filtered = state.data.filter(item => {
+                const f = unwrap(item);
+                const sevOk = !sev || (f.severity || '').toLowerCase() === sev;
+                const pathOk = !path || (f.location && f.location.file || '').toLowerCase().includes(path);
+                const text = `${f.title||''} ${f.description||''} ${f.id||''}`.toLowerCase();
+                const qOk = !q || text.includes(q);
+                return sevOk && pathOk && qOk;
+              });
+              
+              // Sorting
+              state.filtered.sort((a, b) => {
+                  const fa = unwrap(a), fb = unwrap(b);
+                  switch(sort) {
+                      case 'sev_asc': return severityRank(fa.severity) - severityRank(fb.severity);
+                      case 'sev_desc': return severityRank(fb.severity) - severityRank(fa.severity);
+                      case 'file': return (fa.location?.file||'').localeCompare(fb.location?.file||'');
+                      case 'newest': return (b.ts_ms||0) - (a.ts_ms||0);
+                      case 'oldest': return (a.ts_ms||0) - (b.ts_ms||0);
+                      default: return 0;
+                  }
+              });
+
+              render(state.filtered);
+            }
+            
+            compareBtn.onclick = async () => {
+                const baseId = baseRunEl.value;
+                const headId = headRunEl.value;
+                if(!baseId || !headId) return;
+                
+                compareMetaEl.textContent = 'Comparing...';
+                try {
+                    const fetchRun = async (id) => {
+                        const res = await fetch(`/scan/run?scan_id=${id}` + (authEl.value ? `&auth=${authEl.value}` : ''));
+                        const json = await res.json();
+                        return json.findings || [];
+                    };
+                    
+                    const [baseFindings, headFindings] = await Promise.all([fetchRun(baseId), fetchRun(headId)]);
+                    const keyOf = (f) => `${f.id || ''}::${f.location?.file || ''}::${f.location?.line || 0}`;
+                    const baseMap = new Map(baseFindings.map(f => [keyOf(f), f]));
+                    const headMap = new Map(headFindings.map(f => [keyOf(f), f]));
+                    
+                    const diffItems = [];
+                    // Fixed
+                    for (const [k, f] of baseMap) {
+                        if (!headMap.has(k)) diffItems.push({ finding: f, diff: 'fixed', scan_id: baseId });
+                    }
+                    // New & Existing
+                    for (const [k, f] of headMap) {
+                        if (baseMap.has(k)) {
+                             diffItems.push({ finding: f, diff: 'existing', scan_id: headId });
+                        } else {
+                             diffItems.push({ finding: f, diff: 'new', scan_id: headId });
+                        }
+                    }
+                    
+                    state.data = diffItems;
+                    applyFilters();
+                    
+                    const fixed = diffItems.filter(i=>i.diff==='fixed').length;
+                    const neew = diffItems.filter(i=>i.diff==='new').length; 
+                    const exist = diffItems.filter(i=>i.diff==='existing').length;
+                    
+                    compareMetaEl.innerHTML = `
+                        <span style="color:var(--low)">✅ Fixed: ${fixed}</span>
+                        <span style="color:var(--high)">✨ New: ${neew}</span>
+                        <span style="color:var(--med)">⚠️ Existing: ${exist}</span>
+                    `;
+                } catch(e) {
+                     compareMetaEl.textContent = 'Error: ' + e.message;
+                     console.error(e);
+                }
+            };
+            
+            function severityRank(s) {
+                s = (s||'').toLowerCase();
+                if (s==='critical') return 0;
+                if (s==='high') return 1;
+                if (s==='medium') return 2;
+                if (s==='low') return 3;
+                return 4;
+            }
+
+            function render(items) {
+              list.innerHTML = '';
+              empty.style.display = items.length ? 'none' : 'block';
+              if (!items.length) {
+                detail.innerHTML = '<span class="muted">无匹配结果</span>';
+                return;
+              }
+              
+              const diffGroup = (item) => {
+                  if (item.diff === 'new') return '✨ New';
+                  if (item.diff === 'fixed') return '✅ Fixed';
+                  if (item.diff === 'existing') return '⚠️ Existing';
+                  return null;
+              };
+              
+              let lastGroup = null;
+              
+              items.forEach(item => {
+                const group = diffGroup(item);
+                if (group && group !== lastGroup) {
+                    const h = document.createElement('div');
+                    h.className = 'muted';
+                    h.style.margin = '10px 0 6px 0';
+                    h.style.fontSize = '12px';
+                    h.style.borderBottom = '1px solid rgba(255,255,255,0.1)';
+                    h.textContent = group;
+                    list.appendChild(h);
+                    lastGroup = group;
+                }
+              
+                const f = unwrap(item);
+                const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+                const card = document.createElement('div');
+                const sev = normalizeSeverity(f.severity);
+                const status = getDisposition(f);
+                const resolved = status !== 'Open';
+                
+                card.className = `card ${state.selected === item ? 'active' : ''}`;
+                if (resolved) {
+                    card.style.opacity = '0.6';
+                    card.style.textDecoration = 'line-through';
+                }
+                card.innerHTML = `
+                  <div class="meta"><span class="sev ${sev}">${esc(sev)}</span><span>${esc(loc)}</span></div>
+                  <p class="title">${esc(f.title || f.id)}</p>
+                  <div class="muted" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(f.description || '')}</div>
+                `;
+                card.onclick = () => showDetail(item);
+                list.appendChild(card);
+              });
+              
+              const current = state.selected;
+              if (items.length && (!current || !items.includes(current))) {
+                  showDetail(items[0]);
+              }
+            }
+
+            function showDetail(item) {
+                const f = unwrap(item);
+                const loc = f.location ? `${f.location.file}:${f.location.line}` : '';
+                
+                let ts = item.ts_ms;
+                let runId = item.scan_id;
+                if (!ts && state.runInfo) ts = state.runInfo.ts_ms;
+                if (!runId && state.runInfo) runId = state.runInfo.scan_id;
+                
+                const stamp = ts ? new Date(ts).toLocaleString() : '';
+                const sev = normalizeSeverity(f.severity);
+                
+                
+                state.selected = item;
+                dispositionEl.value = getDisposition(f);
+                
+                Array.from(list.children).forEach((el, idx) => {
+                   el.classList.toggle('active', state.filtered[idx] === item);
+                });
+  
+                snippetEl.textContent = 'N/A';
+                aiPromptEl.textContent = '点击「AI 修复建议」生成提示词';
+                detail.innerHTML = `
+                  <div class="section"><strong>${esc(f.title || f.id)}</strong></div>
+                  <div class="section muted">${esc(loc)}</div>
+                  ${runId ? `<div class="section muted">Run: ${esc(runId)}</div>` : ''}
+                  ${stamp ? `<div class="section muted">Seen: ${esc(stamp)}</div>` : ''}
+                  <div class="section">${esc(f.description || 'No description')}</div>
+                  <div class="section"><span class="muted">Remediation:</span><br>${esc(f.remediation || 'N/A')}</div>
+                  <div class="section muted">Severity: ${esc(sev)}</div>
+                `;
+            }
+
+            window.exportJSON = function() {
+                const data = state.filtered.map(item => unwrap(item));
+                downloadFile('scan_results.json', JSON.stringify(data, null, 2));
+            };
+
+            window.exportMarkdown = function() {
+                let md = '| ID | Severity | File | Line | Title |\n|---|---|---|---|---|\n';
+                state.filtered.forEach(item => {
+                    const f = unwrap(item);
+                    const file = f.location ? f.location.file : '';
+                    const line = f.location ? f.location.line : '';
+                    md += `| ${f.id} | ${f.severity} | ${file} | ${line} | ${f.title} |\n`;
+                });
+                downloadFile('scan_results.md', md);
+            };
+
+            function downloadFile(name, content) {
+                const blob = new Blob([content], {type: 'text/plain'});
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = name;
+                a.click();
+            }
+            
+            window.generateIgnore = function() {
+                if (!state.selected) return;
+                const f = unwrap(state.selected);
+                const rule = `# Check: ${f.id}\n# Reason: False positive or accepted risk\n${f.location?.file || '*'}`;
+                navigator.clipboard.writeText(rule).then(() => ping('Ignore rule copied!'));
+            };
+            
+            window.updateDisposition = function(status) {
+                if (!state.selected) return;
+                const f = unwrap(state.selected);
+                const key = getDispositionKey(f);
+                const dispositions = JSON.parse(localStorage.getItem('gitai_dispositions') || '{}');
+                dispositions[key] = status;
+                localStorage.setItem('gitai_dispositions', JSON.stringify(dispositions));
+                ping(`Marked as ${status}`);
+                render(state.filtered); // Refresh UI
+            };
+            
+            function getDispositionKey(f) {
+                // Ideally fingerprint, fallback to ID + Location
+                return f.id + '|' + (f.location ? f.location.file + ':' + f.location.line : '');
+            }
+            
+            function getDisposition(f) {
+                 const dispositions = JSON.parse(localStorage.getItem('gitai_dispositions') || '{}');
+                 return dispositions[getDispositionKey(f)] || 'Open';
+            }
+
+            window.copy = function(type) {
+                if (!state.selected) return;
+                const f = unwrap(state.selected);
+                let text = '';
+                switch(type) {
+                    case 'loc': text = `${f.location?.file}:${f.location?.line}`; break;
+                    case 'remed': text = f.remediation || ''; break;
+                    case 'prompt': 
+                        // Try to get from aiPromptEl first if generated
+                        const content = aiPromptEl.textContent;
+                        if(content && !content.includes('点击')) text = content;
+                        else text = `Explain vulnerability ${f.id} in ${f.location?.file} line ${f.location?.line}`;
+                        break;
+                }
+                if(text) navigator.clipboard.writeText(text).then(() => ping('Copied!'));
+            };
+        
+            async function suggestFix() { // ... same ... 
+              // (keeping logic same, just re-declaring for completeness if I replace whole block)
+              if (!state.selected) { ping('No selection'); return; }
+              const vuln = unwrap(state.selected);
+              const auth = (authEl.value || '').trim();
+              const url = auth ? `/scan/suggest_fix?auth=${encodeURIComponent(auth)}` : '/scan/suggest_fix';
+              aiPromptEl.textContent = 'Loading...';
+              snippetEl.textContent = 'Loading...';
+              try {
+                const res = await fetch(url, {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ vulnerability: vuln, context_lines: 4 }),
+                });
+                const json = await res.json();
+                if (!res.ok) throw new Error(json.error || res.statusText);
+                
+                const payload = json.payload || {};
+                if (json.ai_answer) {
+                    aiPromptEl.textContent = "=== AI Generated Fix ===\n\n" + json.ai_answer + "\n\n=== Prompt Used ===\n" + (payload.prompt || '');
+                } else {
+                    aiPromptEl.textContent = payload.prompt || '(missing prompt)';
+                }
+                const snips = payload.code_snippets || {};
+                const keys = Object.keys(snips);
+                snippetEl.textContent = keys.length ? (snips[keys[0]] || 'N/A') : 'N/A';
+                ping(json.ai_answer ? 'AI Answer Received' : 'Prompt Generated');
+              } catch (e) {
+                aiPromptEl.textContent = 'Error: ' + e;
+                snippetEl.textContent = 'N/A';
+                ping('Error');
+              }
+            }
+
+            function unwrap(item) {
+              return item && item.finding ? item.finding : item;
+            }
+
+            function ping(msg) {
+              toast.textContent = msg;
+              toast.classList.add('show');
+              setTimeout(() => toast.classList.remove('show'), 1800);
+            }
+
+            function debounce(fn, delay) {
+              let t;
+              return () => {
+                clearTimeout(t);
+                t = setTimeout(fn, delay);
+              };
+            }
+      </script>
+        "##,
+    ))
 }
 
 async fn append_line(path: &PathBuf, payload: &[u8]) -> std::io::Result<()> {
@@ -2186,43 +2810,6 @@ async fn append_line(path: &PathBuf, payload: &[u8]) -> std::io::Result<()> {
     file.write_all(payload).await?;
     file.write_all(b"\n").await?;
     Ok(())
-}
-
-async fn append_jsonl_batch(path: &PathBuf, lines: &[Vec<u8>]) -> std::io::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await?;
-    for line in lines {
-        file.write_all(line).await?;
-        file.write_all(b"\n").await?;
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct ScanRunSummary {
-    scan_id: String,
-    ts_ms: u64,
-    source: String,
-    findings_count: usize,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct ScanFindingRecord {
-    scan_id: String,
-    ts_ms: u64,
-    seq: u32,
-    finding: Vulnerability,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ScanPersistLine {
-    Run(ScanRunSummary),
-    Finding(ScanFindingRecord),
 }
 
 static SCAN_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2247,51 +2834,6 @@ fn history_key(record: &ScanFindingRecord) -> (String, String, String, u32, u32)
         record.finding.location.line,
         record.seq,
     )
-}
-
-fn parse_scan_persist_line(line: &str) -> Option<ScanPersistLine> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if let Ok(parsed) = serde_json::from_str::<ScanPersistLine>(trimmed) {
-        return Some(parsed);
-    }
-
-    match serde_json::from_str::<Vulnerability>(trimmed) {
-        Ok(v) => Some(ScanPersistLine::Finding(ScanFindingRecord {
-            scan_id: "legacy".to_string(),
-            ts_ms: 0,
-            seq: 0,
-            finding: v,
-        })),
-        Err(e) => {
-            warn!("Skip corrupted persisted line: {}", e);
-            None
-        }
-    }
-}
-
-async fn read_persisted_scan_lines(path: &PathBuf) -> Vec<ScanPersistLine> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(content) => content
-            .lines()
-            .filter_map(parse_scan_persist_line)
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-async fn read_persisted_scan_history(path: &PathBuf) -> Vec<ScanFindingRecord> {
-    read_persisted_scan_lines(path)
-        .await
-        .into_iter()
-        .filter_map(|line| match line {
-            ScanPersistLine::Run(_) => None,
-            ScanPersistLine::Finding(r) => Some(r),
-        })
-        .collect()
 }
 
 fn read_persisted_edges(path: &PathBuf) -> std::io::Result<Vec<SourceEdge>> {
@@ -2328,6 +2870,125 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     info!(%addr, "Web server listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn console_home() -> Html<String> {
+    let content = r#"
+    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px;">
+        <div class="panel">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <h3>Scan Dashboard</h3>
+                <span class="pill">/scan</span>
+            </div>
+            <p class="muted" style="margin-bottom:20px;">View live scan results, analyze findings, and get AI-powered remediation.</p>
+            <a href="/scan/dashboard" class="btn">Open Scan</a>
+        </div>
+        <div class="panel">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <h3>Guard Dashboard</h3>
+                <span class="pill">/guard</span>
+            </div>
+            <p class="muted" style="margin-bottom:20px;">Check CI/CD guard reports, enforcement status, and policy violations.</p>
+            <a href="/guard/dashboard" class="btn">Open Guard</a>
+        </div>
+        <div class="panel">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <h3>Architecture Graph</h3>
+                <span class="pill">/arch</span>
+            </div>
+            <p class="muted" style="margin-bottom:20px;">Visualize code dependencies and architecture with interactive graphs.</p>
+            <a href="/arch/dashboard" class="btn">Open Arch</a>
+        </div>
+    </div>
+    "#;
+    Html(render_layout("Home", "Home", "", content))
+}
+
+fn render_layout(title: &str, active_tab: &str, extra_css: &str, content: &str) -> String {
+    let nav_items = [
+        ("Home", "/"),
+        ("Scan", "/scan/dashboard"),
+        ("Guard", "/guard/dashboard"),
+        ("Arch", "/arch/dashboard"),
+    ];
+
+    let mut nav_html = String::new();
+    for (name, path) in nav_items {
+        let active_class = if active_tab == name { "active" } else { "" };
+        nav_html.push_str(&format!(
+            r#"<a href="{}" class="nav-item {}">{}</a>"#,
+            path, active_class, name
+        ));
+    }
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>{} - GitAI Console</title>
+  <style>
+    :root {{
+      color-scheme: dark;
+      --bg: #0f172a;
+      --card: #111827;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #22d3ee;
+      --accent-hover: rgba(34, 211, 238, 0.1);
+      --border: rgba(255, 255, 255, 0.08);
+      --high: #ef4444;
+      --med: #f59e0b;
+      --low: #22c55e;
+    }}
+    body {{ margin: 0; font-family: "Inter", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }}
+    header {{
+      height: 60px; padding: 0 24px; display: flex; align-items: center; justify-content: space-between;
+      background: rgba(15, 23, 42, 0.8); backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10;
+    }}
+    .brand {{ font-weight: 700; font-size: 18px; color: #fff; text-decoration: none; display: flex; align-items: center; gap: 8px; }}
+    .nav {{ display: flex; gap: 4px; }}
+    .nav-item {{
+      padding: 8px 16px; border-radius: 6px; color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 500; transition: all 0.2s;
+    }}
+    .nav-item:hover {{ background: var(--border); color: var(--text); }}
+    .nav-item.active {{ background: var(--accent-hover); color: var(--accent); }}
+    main {{ padding: 24px; max-width: 1400px; margin: 0 auto; }}
+
+    /* Shared Utilities */
+    .panel {{ background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); }}
+    .btn {{ display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 16px; background: var(--accent); color: #0f172a; border-radius: 8px; font-weight: 700; font-size: 13px; border: none; cursor: pointer; transition: opacity 0.2s; text-decoration: none; }}
+    .btn:hover {{ opacity: 0.9; }}
+    .muted {{ color: var(--muted); font-size: 13px; }}
+    h3 {{ margin: 0 0 8px; font-size: 16px; color: var(--text); }}
+    input, select, textarea {{ background: #0b1220; border: 1px solid var(--border); color: var(--text); padding: 8px 12px; border-radius: 8px; outline: none; transition: border-color 0.2s; font-family: inherit; }}
+    input:focus, select:focus, textarea:focus {{ border-color: var(--accent); }}
+
+    /* Page Specific Utilities */
+    .pill {{ padding: 4px 10px; border-radius: 999px; background: rgba(34,211,238,0.12); color: var(--accent); font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; }}
+    .toast {{ position: fixed; bottom: 24px; right: 24px; background: #111827; color: var(--text); padding: 12px 16px; border-radius: 8px; border: 1px solid var(--border); box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.5); opacity: 0; transform: translateY(10px); transition: all 0.3s ease; z-index: 50; }}
+    .toast.show {{ opacity: 1; transform: translateY(0); }}
+
+    {}
+  </style>
+</head>
+<body>
+  <header>
+    <a href="/" class="brand">GitAI <span style="font-weight:400; opacity:0.6; font-size: 14px; margin-left: 4px; padding-top: 2px;">Console</span></a>
+    <nav class="nav">
+        {}
+    </nav>
+    <div style="width: 80px;"></div>
+  </header>
+  <main>
+    {}
+  </main>
+</body>
+</html>
+"#,
+        title, extra_css, nav_html, content
+    )
 }
 
 #[cfg(test)]

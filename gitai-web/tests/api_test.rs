@@ -52,10 +52,7 @@ async fn submit_scan_returns_findings() {
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        body.get("version").and_then(|v| v.as_str()),
-        Some(gitai_core::SCAN_ENVELOPE_VERSION_V1)
-    );
+    assert_eq!(body.get("version").and_then(|v| v.as_str()), Some(SCAN_ENVELOPE_VERSION_V1));
     let items = body.get("findings").and_then(|v| v.as_array()).unwrap();
     assert!(items.iter().any(|f| f.get("id") == Some(&"G-002".into()))); // mock finding
 }

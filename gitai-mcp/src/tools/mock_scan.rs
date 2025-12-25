@@ -1,12 +1,14 @@
 //! scan_opengrep tool: returns vulnerabilities via unified scan pipeline.
 
 use async_trait::async_trait;
-use gitai_core::Severity;
+use gitai_core::{ScanEnvelopeV1, Severity};
 use gitai_scanner::{PipelineConfig, RemoteScanMode, ScanInputs, Vulnerability, scan_pipeline};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
+use tracing::{info, warn};
 
 use crate::{
     error::{McpError, Result},
@@ -103,6 +105,18 @@ impl Tool for MockScanTool {
 
         let envelope = pipeline_result.envelope;
 
+        // Webhook 推送（如果配置）
+        // Note: put the status near the top of summary (many MCP clients truncate long output).
+        let webhook_note = match std::env::var("SCAN_WEBHOOK_URL") {
+            Ok(url) if !url.trim().is_empty() => {
+                let token = std::env::var("SCAN_INGEST_TOKEN").ok();
+                post_scan_webhook(url, token, &envelope).await
+            }
+            Ok(_) => "Webhook: disabled (empty SCAN_WEBHOOK_URL)".to_string(),
+            Err(_) => "Webhook: disabled (set SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest)"
+                .to_string(),
+        };
+
         // 格式化输出
         let files: Vec<String> = envelope
             .findings
@@ -118,31 +132,65 @@ impl Tool for MockScanTool {
             envelope.suppressed.len(),
             &envelope.warnings,
             &envelope.engine,
+            &webhook_note,
         );
 
         let json_text =
             serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "[]".to_string());
 
-        // Webhook 推送（如果配置）
-        if let Ok(url) = std::env::var("SCAN_WEBHOOK_URL") {
-            let webhook_findings = envelope.findings.clone();
-            let token = std::env::var("SCAN_INGEST_TOKEN").ok();
-            tokio::spawn(async move {
-                let client = reqwest::Client::new();
-                let mut req = client
-                    .post(url)
-                    .json(&json!({ "findings": webhook_findings }));
-                if let Some(token) = token {
-                    req = req.bearer_auth(token);
-                }
-                let _ = req.send().await;
-            });
-        }
-
         Ok(CallToolResult::success(vec![
             ToolContent::text(summary_text),
             ToolContent::text(json_text),
         ]))
+    }
+}
+
+async fn post_scan_webhook(
+    url: String,
+    token: Option<String>,
+    envelope: &ScanEnvelopeV1,
+) -> String {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return "Webhook: skipped (empty SCAN_WEBHOOK_URL)".to_string();
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        // Avoid system proxy auto-detection (can panic in restricted/sandboxed environments).
+        .no_proxy()
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => return format!("Webhook: client init failed: {err}"),
+    };
+
+    let mut req = client.post(&url).json(envelope);
+    if let Some(token) = token.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        // Compatibility: web accepts Bearer and x-scan-token.
+        req = req.bearer_auth(token).header("x-scan-token", token);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            if status.is_success() {
+                info!(%url, %status, "scan webhook delivered");
+                format!("Webhook: ok ({status})")
+            } else {
+                let body = resp.text().await.unwrap_or_default();
+                warn!(%url, %status, body = %body.trim(), "scan webhook failed");
+                if body.trim().is_empty() {
+                    format!("Webhook: failed ({status})")
+                } else {
+                    format!("Webhook: failed ({status}): {}", body.trim())
+                }
+            }
+        }
+        Err(err) => {
+            warn!(%url, %err, "scan webhook send error");
+            format!("Webhook: send error: {err}")
+        }
     }
 }
 
@@ -285,6 +333,7 @@ fn format_scan_summary(
     suppressed: usize,
     gitaiignore_warnings: &[String],
     engine_label: &str,
+    webhook_note: &str,
 ) -> String {
     let total = findings.len();
     let file_label = if files.len() == 1 {
@@ -297,6 +346,9 @@ fn format_scan_summary(
     lines.push("扫描结果（scan_opengrep）".to_string());
     lines.push(format!("路径: {file_label}"));
     lines.push(format!("引擎: {engine_label}"));
+    if !webhook_note.trim().is_empty() {
+        lines.push(webhook_note.trim().to_string());
+    }
 
     // 统计各严重级别的数量
     let mut critical = 0;
