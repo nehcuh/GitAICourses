@@ -1831,9 +1831,22 @@ async fn guard_dashboard() -> Html<String> {
     <section class="panel">
       <div class="row">
         <input id="auth" placeholder="auth token (optional)" class="form-input" />
+        <select id="statusFilter">
+          <option value="">Filter: Any Status</option>
+          <option value="allow">Status: Allow</option>
+          <option value="warn">Status: Warn</option>
+          <option value="block">Status: Block</option>
+        </select>
+        <select id="failOnFilter">
+          <option value="">Filter: Any fail_on</option>
+          <option value="error">fail_on: error</option>
+          <option value="warn">fail_on: warn</option>
+          <option value="info">fail_on: info</option>
+        </select>
         <button id="reload" class="btn">Reload</button>
         <span class="muted">GET /guard/results · POST /guard/ingest · SSE /guard/events</span>
       </div>
+      <div id="guardSummary" class="muted" style="margin-top:10px;"></div>
       <div id="list" class="list"></div>
     </section>
     <section class="panel">
@@ -1845,20 +1858,51 @@ async fn guard_dashboard() -> Html<String> {
     <div id="toast" class="toast"></div>
     <script>
     const authEl = document.getElementById('auth');
+    const statusFilterEl = document.getElementById('statusFilter');
+    const failOnFilterEl = document.getElementById('failOnFilter');
     const listEl = document.getElementById('list');
     const detailEl = document.getElementById('detail');
     const summaryEl = document.getElementById('summary');
+    const guardSummaryEl = document.getElementById('guardSummary');
     const toast = document.getElementById('toast');
     const reloadBtn = document.getElementById('reload');
-    
+
     const params = new URLSearchParams(location.search);
     authEl.value = params.get('auth') || '';
+    statusFilterEl.value = params.get('status') || '';
+    failOnFilterEl.value = params.get('fail_on') || '';
+
+    // Save filter state to URL on change
+    statusFilterEl.onchange = () => syncFilters();
+    failOnFilterEl.onchange = () => syncFilters();
+
+    function syncFilters() {
+        const p = new URLSearchParams(location.search);
+        if (authEl.value) p.set('auth', authEl.value);
+        else p.delete('auth');
+        if (statusFilterEl.value) p.set('status', statusFilterEl.value);
+        else p.delete('status');
+        if (failOnFilterEl.value) p.set('fail_on', failOnFilterEl.value);
+        else p.delete('fail_on');
+        const newUrl = location.pathname + (p.toString() ? '?' + p.toString() : '');
+        history.replaceState({}, '', newUrl);
+        load();
+    }
 
     function api(path) {
       const auth = (authEl.value || '').trim();
       if (!auth) return path;
       const url = new URL(path, location.origin);
       url.searchParams.set('auth', auth);
+      return url.pathname + '?' + url.searchParams.toString();
+    }
+
+    function apiWithFilters(path) {
+      const auth = (authEl.value || '').trim();
+      const url = new URL(path, location.origin);
+      if (auth) url.searchParams.set('auth', auth);
+      if (statusFilterEl.value) url.searchParams.set('status', statusFilterEl.value);
+      if (failOnFilterEl.value) url.searchParams.set('fail_on', failOnFilterEl.value);
       return url.pathname + '?' + url.searchParams.toString();
     }
 
@@ -1991,9 +2035,10 @@ async fn guard_dashboard() -> Html<String> {
               <div class="meta"><span class="sev ${sev}">${esc(f.severity || sev)}</span><span>${esc(loc)}</span><span>${esc(f.id || '')}</span></div>
               <div><strong>${esc(f.title || f.id || '')}</strong></div>
               <div class="muted">${esc(f.description || '')}</div>
+              <button class="btn outline" style="margin-top:4px;padding:4px 8px;font-size:12px;" onclick="navigator.clipboard.writeText('${esc(loc)}').then(()=>ping('Copied: ${esc(loc)}'))">Copy Loc</button>
             </div>`;
           }).join('')}
-          ${findings.length > top.length ? `<div class="muted" style="margin-top:8px;">… ${findings.length - top.length} more findings in JSON</div>` : ''}
+          ${findings.length > top.length ? `<div class="muted" style="margin-top:8px;">… ${findings.length - top.length} more findings in details</div>` : ''}
         </div>
       `;
 
@@ -2008,7 +2053,33 @@ async fn guard_dashboard() -> Html<String> {
         detailEl.textContent = 'No report yet.';
         return;
       }
-      reports.slice().reverse().forEach((r, idx) => {
+
+      const statusFilter = statusFilterEl.value.toLowerCase();
+      const failOnFilter = failOnFilterEl.value.toLowerCase();
+
+      const filteredReports = reports.slice().reverse().filter(r => {
+        const decision = r.decision || {};
+        const status = norm(decision.status) || '';
+        const failOn = norm(decision.fail_on) || '';
+
+        const statusOk = !statusFilter || status === statusFilter;
+        const failOnOk = !failOnFilter || failOn === failOnFilter;
+
+        return statusOk && failOnOk;
+      });
+
+      // Update guard summary with quick stats
+      if (filteredReports.length > 0) {
+        const totalReports = filteredReports.length;
+        const blocked = filteredReports.filter(r => (r.decision || {}).status === 'block').length;
+        const warned = filteredReports.filter(r => (r.decision || {}).status === 'warn').length;
+        const totalFindings = filteredReports.reduce((sum, r) => sum + ((r.scan || {}).findings || []).length, 0);
+        guardSummaryEl.innerHTML = `${totalReports} reports · ${blocked} blocked · ${warned} warned · ${totalFindings} findings`;
+      } else {
+        guardSummaryEl.textContent = 'No guard reports yet.';
+      }
+
+      filteredReports.forEach((r, idx) => {
         const decision = r.decision || {};
         const scan = r.scan || {};
         const card = document.createElement('div');
@@ -2036,7 +2107,7 @@ async fn guard_dashboard() -> Html<String> {
 
     async function load() {
       try {
-        const res = await fetch(api('/guard/results?offset=0&limit=50'));
+        const res = await fetch(apiWithFilters('/guard/results?offset=0&limit=50'));
         if (!res.ok) {
           detailEl.textContent = `Error: ${res.status} ${res.statusText}`;
           ping('Load failed');
