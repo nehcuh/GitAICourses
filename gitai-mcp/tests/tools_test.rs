@@ -324,6 +324,55 @@ async fn test_scan_opengrep_fallback_to_mock() {
 }
 
 #[tokio::test]
+async fn test_scan_opengrep_webhook_error_is_surfaced_in_summary() {
+    let _guard = lock_env();
+    unsafe {
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
+    }
+
+    let prev_url = std::env::var("SCAN_WEBHOOK_URL").ok();
+    let prev_token = std::env::var("SCAN_INGEST_TOKEN").ok();
+    unsafe {
+        // Invalid URL so the request fails before any real networking (stable in sandboxes).
+        std::env::set_var("SCAN_WEBHOOK_URL", "http://");
+        std::env::set_var("SCAN_INGEST_TOKEN", "secret");
+    }
+
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(MockScanTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_opengrep",
+        "arguments": { "code": "let password = \"123\"; // TODO" }
+    });
+    let request = Request::new(88, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert!(text_at(&call_result, 0).contains("Webhook:"), "{}", text_at(&call_result, 0));
+
+    unsafe {
+        match prev_url {
+            Some(v) => std::env::set_var("SCAN_WEBHOOK_URL", v),
+            None => std::env::remove_var("SCAN_WEBHOOK_URL"),
+        }
+        match prev_token {
+            Some(v) => std::env::set_var("SCAN_INGEST_TOKEN", v),
+            None => std::env::remove_var("SCAN_INGEST_TOKEN"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_scan_opengrep_with_fake_cli() {
     let _guard = lock_env();
     // Fake opengrep that emits semgrep-like JSON
