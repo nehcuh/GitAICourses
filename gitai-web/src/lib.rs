@@ -2211,6 +2211,12 @@ async fn scan_dashboard() -> Html<String> {
                 <select id="head-run" style="min-width:200px; background:rgba(0,0,0,0.2);"></select>
              </div>
              <button class="btn" id="do-compare">Compare</button>
+             <select id="diff-filter" style="background:rgba(0,0,0,0.2); font-size:12px;">
+               <option value="">All Changes</option>
+               <option value="new">✨ New Only</option>
+               <option value="fixed">✅ Fixed Only</option>
+               <option value="existing">⚠️ Existing Only</option>
+             </select>
              <div id="compare-meta" style="color:var(--text);"></div>
           </div>
         </div>
@@ -2263,6 +2269,7 @@ async fn scan_dashboard() -> Html<String> {
             const baseRunEl = document.getElementById('base-run');
             const headRunEl = document.getElementById('head-run');
             const compareBtn = document.getElementById('do-compare');
+            const diffFilterEl = document.getElementById('diff-filter');
             const compareMetaEl = document.getElementById('compare-meta');
             const sevEl = document.getElementById('sev');
             const sortEl = document.getElementById('sort');
@@ -2274,7 +2281,7 @@ async fn scan_dashboard() -> Html<String> {
             const dispositionEl = document.getElementById('disposition');
             const empty = document.getElementById('empty');
             const state = { data: [], filtered: [], selected: null, runs: [] };
-        
+
             document.getElementById('refresh').onclick = loadResults;
             viewEl.onchange = () => { syncState(); onViewChanged(); };
             runSelectEl.onchange = () => {
@@ -2287,6 +2294,7 @@ async fn scan_dashboard() -> Html<String> {
             sortEl.onchange = () => { syncState(); applyFilters(); };
             pathEl.oninput = debounce(() => { syncState(); applyFilters(); }, 200);
             qEl.oninput = debounce(() => { syncState(); applyFilters(); }, 200);
+            diffFilterEl.onchange = () => { syncState(); applyFilters(); };
             authEl.onchange = () => {
                 const token = (authEl.value || '').trim();
                 if (token) {
@@ -2571,16 +2579,27 @@ async fn scan_dashboard() -> Html<String> {
               const path = pathEl.value.toLowerCase();
               const q = qEl.value.toLowerCase();
               const sort = sortEl.value;
-              
+              const diffFilter = diffFilterEl ? diffFilterEl.value : '';
+
               state.filtered = state.data.filter(item => {
                 const f = unwrap(item);
+                // Severity filter
                 const sevOk = !sev || (f.severity || '').toLowerCase() === sev;
+                // Path filter
                 const pathOk = !path || (f.location && f.location.file || '').toLowerCase().includes(path);
+                // Text search
                 const text = `${f.title||''} ${f.description||''} ${f.id||''}`.toLowerCase();
                 const qOk = !q || text.includes(q);
-                return sevOk && pathOk && qOk;
+                // Diff type filter (only in compare mode)
+                let diffOk = true;
+                if (diffFilter && item.diff) {
+                    diffOk = item.diff === diffFilter;
+                } else if (diffFilter) {
+                    diffOk = false;
+                }
+                return sevOk && pathOk && qOk && diffOk;
               });
-              
+
               // Sorting
               state.filtered.sort((a, b) => {
                   const fa = unwrap(a), fb = unwrap(b);
