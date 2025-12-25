@@ -2734,7 +2734,7 @@ async fn scan_dashboard() -> Html<String> {
                 switch(type) {
                     case 'loc': text = `${f.location?.file}:${f.location?.line}`; break;
                     case 'remed': text = f.remediation || ''; break;
-                    case 'prompt': 
+                    case 'prompt':
                         // Try to get from aiPromptEl first if generated
                         const content = aiPromptEl.textContent;
                         if(content && !content.includes('点击')) text = content;
@@ -2743,7 +2743,49 @@ async fn scan_dashboard() -> Html<String> {
                 }
                 if(text) navigator.clipboard.writeText(text).then(() => ping('Copied!'));
             };
-        
+
+            // Keyboard navigation support
+            document.addEventListener('keydown', (e) => {
+                // Don't interfere with input fields
+                if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
+
+                const items = state.filtered;
+                if (items.length === 0) return;
+
+                const currentIndex = items.indexOf(state.selected);
+
+                switch(e.key) {
+                    case 'ArrowUp':
+                        e.preventDefault();
+                        if (currentIndex > 0) {
+                            showDetail(items[currentIndex - 1]);
+                        }
+                        break;
+                    case 'ArrowDown':
+                        e.preventDefault();
+                        if (currentIndex < items.length - 1) {
+                            showDetail(items[currentIndex + 1]);
+                        }
+                        break;
+                    case 'Home':
+                        e.preventDefault();
+                        showDetail(items[0]);
+                        break;
+                    case 'End':
+                        e.preventDefault();
+                        showDetail(items[items.length - 1]);
+                        break;
+                    case '/':
+                        e.preventDefault();
+                        qEl.focus();
+                        break;
+                    case 'f':
+                        e.preventDefault();
+                        pathEl.focus();
+                        break;
+                }
+            });
+
             async function suggestFix() { // ... same ... 
               // (keeping logic same, just re-declaring for completeness if I replace whole block)
               if (!state.selected) { ping('No selection'); return; }
