@@ -2481,12 +2481,14 @@ async fn scan_dashboard() -> Html<String> {
                     state.data = json.findings || [];
                     ping(`Loaded run ${scanId}`);
                     applyFilters();
-                    
+
                     const summary = {
                         scan_id: scanId,
                         engine: json.engine,
                         used_fallback: json.used_fallback,
                         msg: json.fallback_reason,
+                        warnings: json.warnings || [],
+                        suppressed: json.suppressed || [],
                         // Timestamp not in envelope, try to find in runs
                         ts_ms: state.runs.find(r => r.scan_id == scanId)?.ts_ms || 0
                     };
@@ -2517,8 +2519,17 @@ async fn scan_dashboard() -> Html<String> {
                   applyFilters();
                   
                   if (json.run_info) {
-                      state.runInfo = json.run_info;
-                      updateRunMeta(json.run_info);
+                      const runInfo = {
+                          scan_id: json.run_info.scan_id,
+                          engine: json.run_info.engine,
+                          used_fallback: json.run_info.used_fallback,
+                          msg: json.run_info.msg,
+                          warnings: json.run_info.warnings || [],
+                          suppressed: json.run_info.suppressed || [],
+                          ts_ms: json.run_info.ts_ms
+                      };
+                      state.runInfo = runInfo;
+                      updateRunMeta(runInfo);
                       if(runSelectEl.options.length === 0) {
                           const opt = document.createElement('option');
                           opt.value = json.run_info.scan_id;
@@ -2567,9 +2578,25 @@ async fn scan_dashboard() -> Html<String> {
                 const warn = info.used_fallback
                     ? `<span style="color:var(--med)">⚠️ Fallback used${fallbackMsg}</span>`
                     : '';
+                
+                // Warnings display
+                let warningsHtml = '';
+                if (info.warnings && info.warnings.length > 0) {
+                    warningsHtml = `<span style="color:var(--med)" title="${esc(info.warnings.join('; '))}">⚠️ ${info.warnings.length} warnings</span>`;
+                }
+                
+                // Suppressed display
+                let suppressedHtml = '';
+                const suppressedCount = info.suppressed ? info.suppressed.length : 0;
+                if (suppressedCount > 0) {
+                    suppressedHtml = `<span style="color:var(--muted)">🚫 ${suppressedCount} suppressed</span>`;
+                }
+                
                 runMetaEl.innerHTML = `
                     <span class="pill" style="color:var(--text); background:rgba(255,255,255,0.1)">${engine}</span>
                     ${warn}
+                    ${warningsHtml}
+                    ${suppressedHtml}
                     <span class="muted">${state.data.length} findings</span>
                 `;
             }
