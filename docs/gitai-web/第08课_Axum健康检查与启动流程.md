@@ -8,7 +8,7 @@
 ## 📝 完成内容对照
 - `gitai-web/src/lib.rs`: 定义 `AppState`、`/health` 路由、`/scan/results`（先读持久化 JSONL + 内存缓存，支持 offset/limit/filter）、`/scan/submit`（触发 opengrep/semgrep 或 Mock，并写入存储）、`/scan/events`（SSE 推送最新扫描结果）、`/scan/ingest`（MCP webhook 写入，`SCAN_INGEST_TOKEN` + `Authorization: Bearer` 或 `x-scan-token` 鉴权）、`/scan/dashboard` 前端（历史加载 + 实时 SSE、筛选、详情卡片），`serve` 入口；健康检查/接口单测。
 - `gitai-web/Cargo.toml`: 引入 `anyhow` 作为错误返回类型。
-- `gitai-cli/src/main.rs`: `web` 子命令调用 `gitai_web::serve`，构造默认状态。
+- `gitai/src/main.rs`: `web` 子命令调用 `gitai_web::serve`，构造默认状态。
 - `README.md`: 更新 Web 启动示例。
 
 ## 📦 对应提交（建议）
@@ -23,7 +23,7 @@
 6. 单测：`/health` 200、提交扫描返回 Mock 漏洞、分页正确。
 
 ## 从零到一实践步骤
-1) 启动 Web：`cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`。
+1) 启动 Web：`cargo run -p gitai -- web --addr 127.0.0.1:8080`。
 2) 健康检查：`curl http://127.0.0.1:8080/health` 应返回 200 JSON。
 3) 提交扫描：`curl -X POST http://127.0.0.1:8080/scan/submit -d '{"code":"let x=1;"}'`，再访问 `/scan/results` 查看落库结果。
 4) 开启 SSE：在浏览器或 `curl` 订阅 `/scan/events`，验证实时推送。
@@ -32,5 +32,5 @@
 
 ## 🔗 代码落点
 - 路由/入口/测试：`gitai-web/src/lib.rs`
-- CLI 启动：`gitai-cli/src/main.rs`
+- CLI 启动：`gitai/src/main.rs`
 - 文档示例：`README.md`

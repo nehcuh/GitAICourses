@@ -1,0 +1,12 @@
+{
+  "lsp": {},
+  "mcp": {
+    "mcpServers": {
+      "gitai": {
+        "command": "/Users/huchen/Projects/Exercise/GitAICourses/target/debug/gitai",
+        "args": ["mcp"],
+        "env": {}
+      }
+    }
+  }
+}

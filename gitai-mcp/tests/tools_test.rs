@@ -3,12 +3,13 @@
 use gitai_mcp::*;
 use serde_json::json;
 use std::process::Command;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Mutex;
 
 static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn lock_env() -> std::sync::MutexGuard<'static, ()> {
-    ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+async fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.get_or_init(|| Mutex::new(())).lock().await
 }
 
 fn text_at(call_result: &CallToolResult, idx: usize) -> &str {
@@ -279,7 +280,7 @@ async fn test_tools_call_missing_params() {
 
 #[tokio::test]
 async fn test_scan_opengrep_fallback_to_mock() {
-    let _guard = lock_env();
+    let _guard = lock_env().await;
     // Force fallback regardless of developer machine state.
     unsafe {
         std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
@@ -325,7 +326,7 @@ async fn test_scan_opengrep_fallback_to_mock() {
 
 #[tokio::test]
 async fn test_scan_opengrep_webhook_error_is_surfaced_in_summary() {
-    let _guard = lock_env();
+    let _guard = lock_env().await;
     unsafe {
         std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
         std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
@@ -374,7 +375,7 @@ async fn test_scan_opengrep_webhook_error_is_surfaced_in_summary() {
 
 #[tokio::test]
 async fn test_scan_opengrep_with_fake_cli() {
-    let _guard = lock_env();
+    let _guard = lock_env().await;
     // Fake opengrep that emits semgrep-like JSON
     let dir = tempfile::tempdir().unwrap();
     let bin_path = dir.path().join("opengrep_fake.sh");
@@ -442,7 +443,7 @@ echo '{"results":[{"check_id":"semgrep-rule","path":"fake.rs","start":{"line":5}
 
 #[tokio::test]
 async fn test_scan_opengrep_reads_file_when_code_empty() {
-    let _guard = lock_env();
+    let _guard = lock_env().await;
     unsafe {
         std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
         std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
@@ -482,7 +483,7 @@ async fn test_scan_opengrep_reads_file_when_code_empty() {
 
 #[tokio::test]
 async fn test_scan_opengrep_reads_directory() {
-    let _guard = lock_env();
+    let _guard = lock_env().await;
     unsafe {
         std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
         std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
@@ -1710,7 +1711,7 @@ async fn validate_jsonl_scan_envelope() {
     use gitai_core::ScanEnvelopeV1;
     use std::io::Write;
 
-    let _lock = lock_env();
+    let _lock = lock_env().await;
 
     // Create a temporary JSONL file with ScanEnvelopeV1 entries
     let temp_file = tempfile::NamedTempFile::new().unwrap();

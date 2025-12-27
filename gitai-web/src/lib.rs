@@ -8,11 +8,10 @@ use axum::{
 };
 use futures::{Stream, StreamExt};
 use gitai_core::{GuardReport, ScanEnvelopeV1, SourceEdge, SourceGraph};
-use gitai_mcp::{SuggestFixTool, Tool, ToolContent};
-use gitai_scanner::{
-    GitAiIgnore, PipelineConfig, RemoteScanMode, ScanInputs, SuppressedFinding, Vulnerability,
-    scan_pipeline,
-};
+use gitai_scanner::{GitAiIgnore, ScanInputs, SuppressedFinding, Vulnerability};
+use gitai_services::scan::scan_inputs;
+use gitai_services::snippets::read_snippet_under_root;
+use gitai_services::suggest_fix::{SuggestFixInput, SuggestFixMode, suggest_fix};
 
 pub mod llm;
 use llm::LlmClient;
@@ -263,7 +262,7 @@ async fn scan_suggest_fix(
     let root = infer_ignore_root().unwrap_or_else(|| PathBuf::from("."));
 
     let mut snippets = std::collections::HashMap::new();
-    if let Some(snippet) = read_snippet(
+    if let Some(snippet) = read_snippet_under_root(
         &root,
         &req.vulnerability.location.file,
         req.vulnerability.location.line,
@@ -272,18 +271,19 @@ async fn scan_suggest_fix(
         snippets.insert(req.vulnerability.location.file.clone(), snippet);
     }
 
-    let args = json!({
-        "vulnerabilities": vec![req.vulnerability],
-        "code_snippets": if snippets.is_empty() { None::<std::collections::HashMap<String, String>> } else { Some(snippets) },
-        "language": req.language,
-        "mode": "both",
-    });
-
-    let tool = SuggestFixTool::new();
-    let res = match tool.call(Some(args)).await {
+    let out = match suggest_fix(SuggestFixInput {
+        vulnerabilities: vec![req.vulnerability],
+        code_snippets: if snippets.is_empty() { None } else { Some(snippets) },
+        dependencies: None,
+        requirements: None,
+        language: req.language,
+        mode: SuggestFixMode::Both,
+        resolve_downstream: false,
+        root: Some(root.clone()),
+    }) {
         Ok(v) => v,
         Err(e) => {
-            warn!(error=%e, "suggest_fix tool failed");
+            warn!(error=%e, "suggest_fix failed");
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error":"suggest_fix_failed","detail": e.to_string()})),
@@ -292,30 +292,10 @@ async fn scan_suggest_fix(
         }
     };
 
-    let Some((summary, payload_text)) = extract_two_texts(res.content) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error":"unexpected suggest_fix content"})),
-        )
-            .into_response();
-    };
-
-    let payload: Value = match serde_json::from_str(&payload_text) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error=%e, "invalid suggest_fix payload json");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error":"invalid suggest_fix payload","detail": e.to_string()})),
-            )
-                .into_response();
-        }
-    };
-
     let mut ai_answer = None;
     if let Some(client) = &state.llm_client {
         // Extract prompt from payload
-        if let Some(prompt) = payload.get("prompt").and_then(|v| v.as_str()) {
+        if let Some(prompt) = out.payload_json.get("prompt").and_then(|v| v.as_str()) {
             match client.complete(prompt).await {
                 Ok(ans) => ai_answer = Some(ans),
                 Err(e) => warn!(error=%e, "llm completion failed"),
@@ -323,7 +303,11 @@ async fn scan_suggest_fix(
         }
     }
 
-    (StatusCode::OK, Json(SuggestFixResponse { summary, payload, ai_answer })).into_response()
+    (
+        StatusCode::OK,
+        Json(SuggestFixResponse { summary: out.summary, payload: out.payload_json, ai_answer }),
+    )
+        .into_response()
 }
 
 #[derive(Default, Deserialize, Debug)]
@@ -546,16 +530,8 @@ async fn submit_scan(
 
     // 使用统一扫描 Pipeline
     let inputs = ScanInputs::Snippet { code, path };
-    let config = PipelineConfig {
-        remote_mode: RemoteScanMode::Auto,
-        remote_client: None, // Pipeline 会尝试从环境变量创建
-        ignore_root: infer_ignore_root(),
-    };
-
-    match scan_pipeline(inputs, config).await {
-        Ok(pipeline_result) => {
-            let envelope = pipeline_result.envelope;
-
+    match scan_inputs(inputs, infer_ignore_root()).await {
+        Ok(envelope) => {
             // 存储完整 envelope（保留 engine/fallback/warnings/suppressed 等 run 元信息）
             store.ingest_envelope(envelope.clone(), "submit").await;
 
@@ -699,59 +675,6 @@ fn infer_ignore_root() -> Option<PathBuf> {
         }
     }
     std::env::current_dir().ok()
-}
-
-fn extract_two_texts(content: Vec<ToolContent>) -> Option<(String, String)> {
-    let mut texts = Vec::new();
-    for c in content {
-        if let ToolContent::Text { text } = c {
-            texts.push(text);
-        }
-    }
-    if texts.len() >= 2 { Some((texts.remove(0), texts.remove(0))) } else { None }
-}
-
-fn read_snippet(root: &Path, file: &str, line: u32, context_lines: usize) -> Option<String> {
-    if context_lines == 0 {
-        return None;
-    }
-    let root = match root.canonicalize() {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("read_snippet: root canonicalize failed: {}", e);
-            return None;
-        }
-    };
-    let file_path = PathBuf::from(file);
-    let abs = if file_path.is_absolute() { file_path } else { root.join(file_path) };
-    let abs = match abs.canonicalize() {
-        Ok(a) => a,
-        Err(e) => {
-            warn!("read_snippet: file canonicalize failed: {:?} ({})", abs, e);
-            return None;
-        }
-    };
-    if !abs.starts_with(&root) {
-        warn!("read_snippet: security check failed: {:?} not in {:?}", abs, root);
-        return None;
-    }
-    let src = match std::fs::read_to_string(&abs) {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("read_snippet: read failed: {:?} ({})", abs, e);
-            return None;
-        }
-    };
-    let start = line.saturating_sub(context_lines as u32);
-    let end = line.saturating_add(context_lines as u32);
-    let mut buf = String::new();
-    for (idx, text) in src.lines().enumerate() {
-        let ln = (idx + 1) as u32;
-        if ln >= start && ln <= end {
-            buf.push_str(&format!("{ln:>4} | {text}\n"));
-        }
-    }
-    if buf.trim().is_empty() { None } else { Some(buf) }
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
@@ -1229,11 +1152,11 @@ impl ScanStore {
             let mut runs = self.runs.lock().await;
             runs.push_back(run.clone());
             const MAX_RUNS: usize = 200;
-            if runs.len() > MAX_RUNS {
-                if let Some(removed) = runs.pop_front() {
-                    let mut envs = self.envelopes.lock().await;
-                    envs.remove(&removed.scan_id);
-                }
+            if runs.len() > MAX_RUNS
+                && let Some(removed) = runs.pop_front()
+            {
+                let mut envs = self.envelopes.lock().await;
+                envs.remove(&removed.scan_id);
             }
         }
 
@@ -1387,12 +1310,11 @@ impl ScanStore {
             }
         }
         // Fallback to disk if memory empty
-        if let Some(path) = &self.persist_path {
-            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
-                if let Some(last_line) = lines.last() {
-                    return last_line.envelope.findings.clone();
-                }
-            }
+        if let Some(path) = &self.persist_path
+            && let Ok(lines) = read_persisted_scan_lines_v1(path).await
+            && let Some(last_line) = lines.last()
+        {
+            return last_line.envelope.findings.clone();
         }
         Vec::new()
     }
@@ -1404,12 +1326,12 @@ impl ScanStore {
             return Some(env.clone());
         }
         // Try disk
-        if let Some(path) = &self.persist_path {
-            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
-                for line in lines {
-                    if line.scan_id == scan_id {
-                        return Some(line.envelope);
-                    }
+        if let Some(path) = &self.persist_path
+            && let Ok(lines) = read_persisted_scan_lines_v1(path).await
+        {
+            for line in lines {
+                if line.scan_id == scan_id {
+                    return Some(line.envelope);
                 }
             }
         }
@@ -1431,20 +1353,20 @@ impl ScanStore {
         let mut out = Vec::new();
 
         // 1. From Disk (V1 format)
-        if let Some(path) = &self.persist_path {
-            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
-                for line in lines {
-                    for (idx, finding) in line.envelope.findings.iter().enumerate() {
-                        let rec = ScanFindingRecord {
-                            scan_id: line.scan_id.clone(),
-                            ts_ms: line.ts_ms,
-                            seq: idx as u32,
-                            finding: finding.clone(),
-                        };
-                        let key = history_key(&rec);
-                        if seen.insert(key) {
-                            out.push(rec);
-                        }
+        if let Some(path) = &self.persist_path
+            && let Ok(lines) = read_persisted_scan_lines_v1(path).await
+        {
+            for line in lines {
+                for (idx, finding) in line.envelope.findings.iter().enumerate() {
+                    let rec = ScanFindingRecord {
+                        scan_id: line.scan_id.clone(),
+                        ts_ms: line.ts_ms,
+                        seq: idx as u32,
+                        finding: finding.clone(),
+                    };
+                    let key = history_key(&rec);
+                    if seen.insert(key) {
+                        out.push(rec);
                     }
                 }
             }
@@ -1481,21 +1403,21 @@ impl ScanStore {
         let mut runs = HashMap::<String, ScanRunSummary>::new();
 
         // 1. From Disk
-        if let Some(path) = &self.persist_path {
-            if let Ok(lines) = read_persisted_scan_lines_v1(path).await {
-                for line in lines {
-                    runs.insert(
-                        line.scan_id.clone(),
-                        ScanRunSummary {
-                            scan_id: line.scan_id,
-                            ts_ms: line.ts_ms,
-                            source: line.source,
-                            findings_count: line.envelope.findings.len(),
-                            engine: line.envelope.engine,
-                            used_fallback: line.envelope.used_fallback,
-                        },
-                    );
-                }
+        if let Some(path) = &self.persist_path
+            && let Ok(lines) = read_persisted_scan_lines_v1(path).await
+        {
+            for line in lines {
+                runs.insert(
+                    line.scan_id.clone(),
+                    ScanRunSummary {
+                        scan_id: line.scan_id,
+                        ts_ms: line.ts_ms,
+                        source: line.source,
+                        findings_count: line.envelope.findings.len(),
+                        engine: line.envelope.engine,
+                        used_fallback: line.envelope.used_fallback,
+                    },
+                );
             }
         }
 

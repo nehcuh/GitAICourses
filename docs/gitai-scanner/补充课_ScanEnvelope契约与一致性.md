@@ -12,7 +12,7 @@
 
 在 GitAI 项目中，我们提供了三种扫描入口：
 
-1. **CLI Guard** (`gitai-cli/src/guard.rs`) - 命令行 Guard 扫描
+1. **CLI Guard** (`gitai/src/guard.rs`) - 命令行 Guard 扫描
 2. **MCP Tools** (`gitai-mcp/src/tools/*.rs`) - AI Agent 工具调用
 3. **Web API** (`gitai-web/src/lib.rs`) - HTTP 接口
 
@@ -298,7 +298,7 @@ let api_key = "secret";
 ```bash
 # 1. 启动 Web 服务器
 cargo build
-./target/debug/gitai-cli web --addr 127.0.0.1:8080 &
+./target/debug/gitai web --addr 127.0.0.1:8080 &
 
 # 2. 测试 Web API
 curl -X POST http://127.0.0.1:8080/scan/submit \
@@ -307,7 +307,7 @@ curl -X POST http://127.0.0.1:8080/scan/submit \
   | jq '.'
 
 # 3. 测试 MCP
-cat <<EOF | ./target/debug/gitai-cli mcp --once
+cat <<EOF | ./target/debug/gitai mcp --once
 {
   "jsonrpc": "2.0",
   "id": 1,
@@ -325,7 +325,7 @@ EOF
 # 4. 测试 CLI Guard
 mkdir /tmp/gitai-test
 echo 'let password = "123";' > /tmp/gitai-test/test.rs
-./target/debug/gitai-cli guard --root /tmp/gitai-test --format json
+./target/debug/gitai guard --root /tmp/gitai-test --format json
 ```
 
 ---

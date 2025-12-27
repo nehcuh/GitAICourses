@@ -185,5 +185,5 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gitai-cli-${{ matrix.os }}
-          path: target/release/gitai-cli
+          name: gitai-${{ matrix.os }}
+          path: target/release/gitai

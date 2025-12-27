@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use gitai_core::graph::ast_parser::AstParser;
-use gitai_core::graph::discovery::{
-    AutoDiscoveryGuardrails, DiscoveryEngine, DiscoverySummary, FileDeps, discover_git_changes,
-};
+use gitai_core::graph::discovery::{AutoDiscoveryGuardrails, DiscoverySummary, FileDeps};
 use gitai_core::graph::parser::BasicRegexParser;
-use gitai_core::graph::rust_semantic::discover_rust_symbol_graph;
 use gitai_core::graph::symbol_graph::SymbolGraphV1;
 use gitai_core::{ImpactResult, SourceEdge, SourceGraph, build_analyzer};
+use gitai_io::discovery::DiscoveryEngine;
+use gitai_io::queries::FsQuerySource;
+use gitai_io::rust_semantic::discover_rust_symbol_graph;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,8 +17,10 @@ use std::time::Duration;
 
 use crate::{
     error::{McpError, Result},
+    path_input::normalize_path_input,
     tool::{CallToolResult, InputSchema, Tool, ToolContent, ToolInfo},
 };
+use gitai_services::architecture::Granularity as ServicesGranularity;
 
 const DEFAULT_AUTO_DISCOVERY_LIMIT: usize = 400;
 const TOP_DIR_LIMIT: usize = 8;
@@ -313,7 +315,7 @@ impl Tool for ArchitectureTool {
             ensure_granularity("granularity", granularity)?;
         }
         if let Some(root) = req.root.as_mut() {
-            *root = root.trim().to_string();
+            *root = normalize_path_input(root);
             ensure_non_empty("root", root)?;
         }
         if let Some(limit) = req.auto_limit {
@@ -365,15 +367,59 @@ impl Tool for ArchitectureTool {
             ));
         }
         let include_git_default = self.include_git_changes_default;
+        let include_git = req.include_git_changes.unwrap_or(include_git_default);
+
+        // Fast path: delegate default auto mode (no manual edges/files + no custom auto params + no webhook)
+        // to gitai-services, so MCP tool stays thin.
+        let is_default_auto = req.auto.unwrap_or(false)
+            && req.edges.is_none()
+            && req.files.is_none()
+            && req.auto_limit.is_none()
+            && req.auto_max_file_bytes.is_none()
+            && req.auto_max_total_bytes.is_none()
+            && req.auto_max_parse_ms.is_none()
+            && std::env::var("ARCH_WEBHOOK_URL").is_err();
+        if is_default_auto {
+            let root = req.root.as_deref().unwrap_or(".");
+            let granularity = match req.granularity.as_deref().unwrap_or("file") {
+                "symbol" => ServicesGranularity::Symbol,
+                _ => ServicesGranularity::File,
+            };
+            let changed_files = req.changed_files.clone().unwrap_or_default();
+
+            let out = gitai_services::architecture::run_architecture_summary(
+                Path::new(root),
+                &req.target,
+                &changed_files,
+                include_git,
+                granularity,
+            )
+            .await
+            .map_err(|e| match e {
+                gitai_services::architecture::ArchitectureError::InvalidParams(msg) => {
+                    McpError::InvalidParams(msg)
+                }
+                gitai_services::architecture::ArchitectureError::Internal(msg) => {
+                    McpError::InternalError(msg)
+                }
+            })?;
+
+            let payload =
+                serde_json::to_string_pretty(&out.payload).unwrap_or_else(|_| "{}".to_string());
+            return Ok(CallToolResult::success(vec![
+                ToolContent::text(out.summary),
+                ToolContent::text(payload),
+            ]));
+        }
 
         // Pre-calculate git changes asynchronously if needed
         let mut git_changes_opt = None;
-        let targets_empty = req.changed_files.as_ref().map_or(true, |v| v.is_empty());
-        let include_git = req.include_git_changes.unwrap_or(include_git_default);
+        let targets_empty = req.changed_files.as_ref().is_none_or(|v| v.is_empty());
         if targets_empty && req.auto.unwrap_or(false) && include_git {
-            git_changes_opt = discover_git_changes(req.root.as_deref().unwrap_or("."))
-                .await
-                .ok();
+            git_changes_opt =
+                gitai_io::git::discover_git_changes(req.root.as_deref().unwrap_or("."))
+                    .await
+                    .ok();
         }
 
         let (summary, payload) = tokio::task::spawn_blocking(move || {
@@ -435,7 +481,9 @@ impl Tool for ArchitectureTool {
                 } else {
                     let mut engine = DiscoveryEngine::new(limit, guardrails);
                     // Use AstParser for all supported languages
-                    engine.register_parser(Arc::new(AstParser::new()));
+                    engine.register_parser(Arc::new(AstParser::with_query_source(Arc::new(
+                        FsQuerySource::new(),
+                    ))));
 
                     let discovery = engine.discover(root);
                     auto_files = discovery.files;
@@ -681,7 +729,7 @@ impl Tool for ArchitectureGraphTool {
             ensure_granularity("granularity", granularity)?;
         }
         if let Some(root) = req.root.as_mut() {
-            *root = root.trim().to_string();
+            *root = normalize_path_input(root);
             ensure_non_empty("root", root)?;
         }
         if let Some(limit) = req.auto_limit {
@@ -732,9 +780,10 @@ impl Tool for ArchitectureGraphTool {
         let mut git_changes_opt = None;
         let include_git = req.include_git_changes.unwrap_or(include_git_default);
         if include_git {
-            git_changes_opt = discover_git_changes(req.root.as_deref().unwrap_or("."))
-                .await
-                .ok();
+            git_changes_opt =
+                gitai_io::git::discover_git_changes(req.root.as_deref().unwrap_or("."))
+                    .await
+                    .ok();
         }
 
         let (summary, payload) = tokio::task::spawn_blocking(move || {
@@ -793,7 +842,9 @@ impl Tool for ArchitectureGraphTool {
                 } else {
                     let mut engine = DiscoveryEngine::new(limit, guardrails);
                     engine.register_parser(Arc::new(BasicRegexParser::new()));
-                    engine.register_parser(Arc::new(AstParser::new()));
+                    engine.register_parser(Arc::new(AstParser::with_query_source(Arc::new(
+                        FsQuerySource::new(),
+                    ))));
 
                     let discovery = engine.discover(root);
                     auto_summary = Some(discovery.summary);
@@ -803,11 +854,11 @@ impl Tool for ArchitectureGraphTool {
                             graph.add_edge(&f.file, dep);
                         }
                     }
-                if req.include_git_changes.unwrap_or(include_git_default) {
-                    if let Some(changes) = git_changes_opt {
-                        for ch in changes {
-                            graph.add_edge("git-changed", ch);
-                        }
+                if req.include_git_changes.unwrap_or(include_git_default)
+                    && let Some(changes) = git_changes_opt
+                {
+                    for ch in changes {
+                        graph.add_edge("git-changed", ch);
                     }
                 }
                 }

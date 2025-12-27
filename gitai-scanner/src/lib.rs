@@ -9,6 +9,7 @@ use tokio::process::Command;
 
 mod gitai_ignore;
 mod path_utils;
+pub mod remote_sast;
 
 pub mod mock;
 pub mod native;
@@ -18,6 +19,10 @@ pub use gitai_core::{FilteredFindings, Location, Severity, SuppressedFinding, Vu
 pub use gitai_ignore::{GITAIIGNORE_FILENAME, GitAiIgnore, GitAiIgnoreError, GitAiIgnoreLoad};
 pub use pipeline::{
     PipelineConfig, PipelineError, PipelineResult, RemoteScanMode, ScanInputs, scan_pipeline,
+};
+pub use remote_sast::{
+    SastClient, SastError, SastScanInput, SastScanRequest, SastScanResponse,
+    remote_sast_fallback_finding,
 };
 
 // Re-export MockScanner for backward compatibility
@@ -274,7 +279,7 @@ impl OpengrepScanner {
         // Ensure kill on drop for timeout safety
         cmd.kill_on_drop(true);
 
-        let output = gitai_core::process::output_with_timeout(&mut cmd, timeout)
+        let output = gitai_io::process::output_with_timeout(&mut cmd, timeout)
             .await
             .map_err(|e| {
                 use gitai_core::GitAiError;
@@ -879,6 +884,7 @@ exit 2
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn opengrep_scanner_sets_utf8_locale_when_process_locale_is_ascii() {
         let _lock = lock_env();
         let _restore = EnvRestore::capture();

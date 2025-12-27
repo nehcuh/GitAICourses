@@ -5,12 +5,13 @@ use gitai_core::{
     SuggestFixReport,
 };
 use gitai_devtools::devops_mock::DevOpsMockProvider;
-use gitai_devtools::sast::SastClient;
 use gitai_github::{GitHubClient, RepoRef};
-use gitai_mcp::{ArchitectureTool, SuggestFixTool, tool::Tool};
-use gitai_scanner::{PipelineConfig, ScanInputs, Severity, Vulnerability};
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use gitai_scanner::{PipelineConfig, ScanInputs, Severity, remote_sast::SastClient};
+use gitai_services::architecture::{Granularity, run_architecture_summary};
+use gitai_services::snippets::snippets_for_findings_under_root;
+use gitai_services::suggest_fix::{DepContext, SuggestFixInput, SuggestFixMode, suggest_fix};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -171,8 +172,6 @@ pub enum IssueAutoStrategy {
 pub enum GuardError {
     #[error("invalid params: {0}")]
     InvalidParams(String),
-    #[error("io error: {0}")]
-    Io(String),
     #[error(transparent)]
     GitAi(#[from] gitai_core::GitAiError),
     #[error("json error: {0}")]
@@ -659,12 +658,12 @@ fn is_scannable_path(path: &str) -> bool {
     Path::new(&path_norm)
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| gitai_core::config::is_scannable_ext(ext))
+        .map(gitai_core::config::is_scannable_ext)
         .unwrap_or(false)
 }
 
 async fn discover_git_changes(root: &Path) -> Result<Vec<String>, GuardError> {
-    Ok(gitai_core::graph::discovery::discover_git_changes(root.to_string_lossy().as_ref()).await?)
+    Ok(gitai_io::git::discover_git_changes(root.to_string_lossy().as_ref()).await?)
 }
 
 async fn scan_files(
@@ -856,30 +855,17 @@ async fn run_architecture(
         .cloned()
         .ok_or_else(|| GuardError::InvalidParams("changed_files is empty".to_string()))?;
 
-    let mut tool = ArchitectureTool::new();
-    tool.set_include_git_changes(false);
+    let out = run_architecture_summary(
+        root,
+        &target,
+        changed_files,
+        false, // include_git_changes
+        Granularity::Symbol,
+    )
+    .await
+    .map_err(|e| GuardError::InvalidParams(e.to_string()))?;
 
-    let args = json!({
-        "target": target,
-        "auto": true,
-        "granularity": "symbol",
-        "root": root.to_string_lossy(),
-        "changed_files": changed_files,
-        "include_git_changes": false,
-    });
-
-    let res = tool
-        .call(Some(args))
-        .await
-        .map_err(|e| GuardError::InvalidParams(e.to_string()))?;
-
-    let (summary, payload) = extract_two_texts(res.content).ok_or_else(|| {
-        GuardError::Json("architecture_summary returned unexpected content".into())
-    })?;
-    let payload: Value =
-        serde_json::from_str(&payload).map_err(|e| GuardError::Json(e.to_string()))?;
-
-    Ok(ArchitectureReport { summary, payload })
+    Ok(ArchitectureReport { summary: out.summary, payload: out.payload })
 }
 
 async fn run_suggest_fix(
@@ -901,41 +887,32 @@ async fn run_suggest_fix(
         findings.truncate(cmd.max_findings);
     }
 
-    let mut snippets = HashMap::new();
-    if !scan.files.is_empty()
-        && let Ok(s) = build_snippets(Path::new(&cmd.root), &findings, cmd.snippet_context)
-    {
-        snippets = s;
-    }
+    let snippets = if scan.files.is_empty() {
+        HashMap::new()
+    } else {
+        snippets_for_findings_under_root(Path::new(&cmd.root), &findings, cmd.snippet_context)
+    };
 
     let dependencies = arch.and_then(|a| deps_from_arch_payload(&a.payload));
 
-    let tool = SuggestFixTool::new();
-    let args = json!({
-        "vulnerabilities": findings,
-        "code_snippets": if snippets.is_empty() { None::<HashMap<String, String>> } else { Some(snippets) },
-        "dependencies": dependencies,
-        "requirements": reqs,
-        "mode": "both",
-        "resolve_downstream": cmd.resolve_downstream,
-        "root": cmd.root, // Pass root to help tool find project root if needed
-    });
+    let out = suggest_fix(SuggestFixInput {
+        vulnerabilities: findings,
+        code_snippets: if snippets.is_empty() { None } else { Some(snippets) },
+        dependencies,
+        requirements: reqs.cloned(),
+        language: None,
+        mode: SuggestFixMode::Both,
+        resolve_downstream: cmd.resolve_downstream,
+        root: Some(PathBuf::from(cmd.root.clone())),
+    })
+    .map_err(|e| GuardError::InvalidParams(e.to_string()))?;
 
-    let res = tool
-        .call(Some(args))
-        .await
-        .map_err(|e| GuardError::InvalidParams(e.to_string()))?;
-    let (summary, payload) = extract_two_texts(res.content)
-        .ok_or_else(|| GuardError::Json("suggest_fix returned unexpected content".into()))?;
-    let payload: Value =
-        serde_json::from_str(&payload).map_err(|e| GuardError::Json(e.to_string()))?;
-
-    Ok(SuggestFixReport { summary, payload })
+    Ok(SuggestFixReport { summary: out.summary, payload: out.payload_json })
 }
 
-fn deps_from_arch_payload(payload: &Value) -> Option<Value> {
+fn deps_from_arch_payload(payload: &Value) -> Option<HashMap<String, DepContext>> {
     let impacts = payload.get("impacts")?.as_array()?;
-    let mut out = serde_json::Map::new();
+    let mut out: HashMap<String, DepContext> = HashMap::new();
     for impact in impacts {
         let target = impact.get("target")?.as_str()?.to_string();
         let upstream = impact.get("upstream").and_then(|v| v.as_array()).map(|a| {
@@ -952,59 +929,9 @@ fn deps_from_arch_payload(payload: &Value) -> Option<Value> {
                     .collect::<Vec<_>>()
             });
 
-        out.insert(target, json!({ "upstream": upstream, "downstream": downstream }));
+        out.insert(target, DepContext { upstream, downstream });
     }
-    Some(Value::Object(out))
-}
-
-fn build_snippets(
-    root: &Path,
-    findings: &[Vulnerability],
-    context_lines: usize,
-) -> Result<HashMap<String, String>, GuardError> {
-    let mut by_file: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-    for f in findings {
-        by_file
-            .entry(f.location.file.clone())
-            .or_default()
-            .push(f.location.line);
-    }
-
-    let mut out = HashMap::new();
-    for (file, lines) in by_file {
-        let path = root.join(&file);
-        let src = std::fs::read_to_string(&path).map_err(|e| GuardError::Io(e.to_string()))?;
-        let mut wanted: HashSet<u32> = HashSet::new();
-        for line in lines {
-            let start = line.saturating_sub(context_lines as u32);
-            let end = line.saturating_add(context_lines as u32);
-            for ln in start..=end {
-                wanted.insert(ln);
-            }
-        }
-
-        let mut buf = String::new();
-        for (idx, text) in src.lines().enumerate() {
-            let ln = (idx + 1) as u32;
-            if wanted.contains(&ln) {
-                buf.push_str(&format!("{ln:>4} | {text}\n"));
-            }
-        }
-        if !buf.trim().is_empty() {
-            out.insert(file, buf);
-        }
-    }
-    Ok(out)
-}
-
-fn extract_two_texts(content: Vec<gitai_mcp::tool::ToolContent>) -> Option<(String, String)> {
-    let mut texts = Vec::new();
-    for c in content {
-        if let gitai_mcp::tool::ToolContent::Text { text } = c {
-            texts.push(text);
-        }
-    }
-    if texts.len() >= 2 { Some((texts[0].clone(), texts[1].clone())) } else { None }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn parse_issue_ref(input: &str) -> Result<(Option<String>, u64), GuardError> {
@@ -1168,7 +1095,7 @@ fn infer_repo_from_git_remote(root: &Path) -> Result<Option<String>, GuardError>
         .arg(root)
         .args(["remote", "get-url", "origin"])
         .output()
-        .map_err(|e| gitai_core::GitAiError::Io(e))?;
+        .map_err(gitai_core::GitAiError::Io)?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -1177,38 +1104,6 @@ fn infer_repo_from_git_remote(root: &Path) -> Result<Option<String>, GuardError>
         return Ok(None);
     }
     Ok(gitai_github::extract_owner_repo_from_remote_url(&url))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_git_status_porcelain_basic() {
-        let out = " M gitai-cli/src/main.rs\n?? new.txt\nD  old.rs\nR  a.rs -> b.rs\n";
-        let files = gitai_core::graph::discovery::parse_git_status_porcelain(out);
-        assert!(files.contains(&"gitai-cli/src/main.rs".to_string()));
-        assert!(files.contains(&"new.txt".to_string()));
-        assert!(files.contains(&"b.rs".to_string()));
-        assert!(!files.contains(&"old.rs".to_string()));
-    }
-
-    #[test]
-    fn parses_issue_ref_variants() {
-        assert_eq!(parse_issue_ref("123").unwrap(), (None, 123));
-        assert_eq!(parse_issue_ref("#123").unwrap(), (None, 123));
-        assert_eq!(
-            parse_issue_ref("owner/repo#123").unwrap(),
-            (Some("owner/repo".to_string()), 123)
-        );
-    }
-
-    #[test]
-    fn extracts_issue_numbers_from_text() {
-        assert_eq!(extract_issue_numbers("closes #123"), vec![123]);
-        assert_eq!(extract_issue_numbers("no issue here"), Vec::<u64>::new());
-        assert_eq!(extract_issue_numbers("refs #1 and owner/repo#2 and #1"), vec![1, 2]);
-    }
 }
 
 // ============================================================================
@@ -1279,17 +1174,17 @@ fn create_providers(cmd: &GuardCmd, root: &Path) -> Vec<Arc<dyn RequirementProvi
             .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
             .or_else(|| infer_repo_from_git_remote(root).ok().flatten());
 
-        if let Some(repo_str) = repo {
-            if let Ok(repo_ref) = RepoRef::parse(&repo_str) {
-                let api_base = cmd
-                    .github_api_base
-                    .clone()
-                    .or_else(|| std::env::var("GITHUB_API_BASE").ok())
-                    .unwrap_or_else(|| "https://api.github.com".to_string());
+        if let Some(repo_str) = repo
+            && let Ok(repo_ref) = RepoRef::parse(&repo_str)
+        {
+            let api_base = cmd
+                .github_api_base
+                .clone()
+                .or_else(|| std::env::var("GITHUB_API_BASE").ok())
+                .unwrap_or_else(|| "https://api.github.com".to_string());
 
-                if let Ok(client) = GitHubClient::new(api_base) {
-                    providers.push(Arc::new(GitHubIssueProviderForCLI::new(client, repo_ref)));
-                }
+            if let Ok(client) = GitHubClient::new(api_base) {
+                providers.push(Arc::new(GitHubIssueProviderForCLI::new(client, repo_ref)));
             }
         }
     }
@@ -1449,5 +1344,37 @@ async fn fetch_requirements_legacy(
             warnings.push(format!("failed to fetch issue {issue_number}: {err}"));
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_git_status_porcelain_basic() {
+        let out = " M gitai/src/main.rs\n?? new.txt\nD  old.rs\nR  a.rs -> b.rs\n";
+        let files = gitai_core::graph::discovery::parse_git_status_porcelain(out);
+        assert!(files.contains(&"gitai/src/main.rs".to_string()));
+        assert!(files.contains(&"new.txt".to_string()));
+        assert!(files.contains(&"b.rs".to_string()));
+        assert!(!files.contains(&"old.rs".to_string()));
+    }
+
+    #[test]
+    fn parses_issue_ref_variants() {
+        assert_eq!(parse_issue_ref("123").unwrap(), (None, 123));
+        assert_eq!(parse_issue_ref("#123").unwrap(), (None, 123));
+        assert_eq!(
+            parse_issue_ref("owner/repo#123").unwrap(),
+            (Some("owner/repo".to_string()), 123)
+        );
+    }
+
+    #[test]
+    fn extracts_issue_numbers_from_text() {
+        assert_eq!(extract_issue_numbers("closes #123"), vec![123]);
+        assert_eq!(extract_issue_numbers("no issue here"), Vec::<u64>::new());
+        assert_eq!(extract_issue_numbers("refs #1 and owner/repo#2 and #1"), vec![1, 2]);
     }
 }

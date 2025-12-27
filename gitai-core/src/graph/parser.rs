@@ -113,65 +113,24 @@ fn extract_path(raw: &str) -> Option<String> {
 
 pub(crate) fn resolve_to_file(
     mod_path: &str,
-    root: &Path,
+    _root: &Path,
     known: &HashSet<String>,
 ) -> Option<String> {
+    if known.is_empty() {
+        return None;
+    }
     let mut parts: Vec<&str> = mod_path.split("::").collect();
     while !parts.is_empty() {
-        let candidate = root.join("src").join(parts.join("/")).with_extension("rs");
-        if candidate.exists()
-            && let Ok(rel) = candidate.strip_prefix(root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known.is_empty() || known.contains(&rel_str) {
-                return Some(rel_str);
-            }
+        let rel = PathBuf::from("src")
+            .join(parts.join("/"))
+            .with_extension("rs");
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if known.contains(&rel_str) {
+            return Some(rel_str);
         }
         parts.pop();
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn test_parse_rust_dependencies() {
-        let tmp_dir = tempfile::tempdir().unwrap();
-        let root = tmp_dir.path();
-
-        let src_graph = root.join("src/graph");
-        std::fs::create_dir_all(&src_graph).unwrap();
-        std::fs::write(src_graph.join("discovery.rs"), "").unwrap();
-        std::fs::write(src_graph.join("parser.rs"), "").unwrap();
-        std::fs::write(root.join("src/foo.rs"), "").unwrap();
-
-        let content = r#"
-            use crate::graph::discovery::DiscoveryEngine;
-            use crate::graph::parser::LanguageParser;
-            mod foo;
-            use std::collections::HashMap; // external, ignored
-        "#;
-
-        let mut known = HashSet::new();
-        known.insert("src/graph/discovery.rs".to_string());
-        known.insert("src/graph/parser.rs".to_string());
-        known.insert("src/foo.rs".to_string());
-
-        let deps = parse_rust_dependencies(content, root, &known);
-        assert!(deps.contains(&"src/graph/discovery.rs".to_string()));
-        assert!(deps.contains(&"src/graph/parser.rs".to_string()));
-        assert!(deps.contains(&"src/foo.rs".to_string()));
-    }
-
-    #[test]
-    fn test_extract_path() {
-        assert_eq!(extract_path("foo::bar::Baz").as_deref(), Some("foo::bar"));
-        assert_eq!(extract_path("foo::Bar").as_deref(), Some("foo"));
-        assert_eq!(extract_path("crate::foo::Bar").as_deref(), Some("crate::foo"));
-    }
 }
 
 fn parse_js_ts_dependencies(
@@ -251,10 +210,13 @@ pub(crate) fn resolve_py_module(
     module: &str,
     import_name: Option<&str>,
     parent: &Path,
-    root: &Path,
+    _root: &Path,
     known: &HashSet<String>,
 ) -> Option<String> {
     if module.is_empty() {
+        return None;
+    }
+    if known.is_empty() {
         return None;
     }
 
@@ -309,14 +271,9 @@ pub(crate) fn resolve_py_module(
     }
 
     for cand in candidates {
-        let abs = root.join(&cand);
-        if abs.exists()
-            && let Ok(rel) = abs.strip_prefix(root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known.is_empty() || known.contains(&rel_str) {
-                return Some(rel_str);
-            }
+        let rel_str = cand.to_string_lossy().replace('\\', "/");
+        if known.contains(&rel_str) {
+            return Some(rel_str);
         }
     }
     None
@@ -374,6 +331,9 @@ fn parse_java_dependencies(content: &str, root: &Path, known: &HashSet<String>) 
 }
 
 fn resolve_java_import(module: &str, root: &Path, known: &HashSet<String>) -> Option<String> {
+    if known.is_empty() {
+        return None;
+    }
     let mut rel = module.replace('.', "/");
     if rel.ends_with("/*") {
         rel.truncate(rel.len().saturating_sub(2));
@@ -384,13 +344,10 @@ fn resolve_java_import(module: &str, root: &Path, known: &HashSet<String>) -> Op
         root.join("src/test/java").join(&rel).with_extension("java"),
     ];
     for cand in candidates {
-        if cand.exists()
-            && let Ok(relpath) = cand.strip_prefix(root)
-        {
-            let rel_str = relpath.to_string_lossy().replace('\\', "/");
-            if known.is_empty() || known.contains(&rel_str) {
-                return Some(rel_str);
-            }
+        let relpath = cand.strip_prefix(root).unwrap_or(&cand);
+        let rel_str = relpath.to_string_lossy().replace('\\', "/");
+        if known.contains(&rel_str) {
+            return Some(rel_str);
         }
     }
     None
@@ -417,9 +374,12 @@ fn extract_string_literal(line: &str) -> Option<String> {
 pub(crate) fn resolve_relative_js(
     import_path: &str,
     parent: &Path,
-    root: &Path,
+    _root: &Path,
     known: &HashSet<String>,
 ) -> Option<String> {
+    if known.is_empty() {
+        return None;
+    }
     let mut base = parent.to_path_buf();
     for comp in Path::new(import_path).components() {
         match comp {
@@ -443,15 +403,52 @@ pub(crate) fn resolve_relative_js(
         }
     }
     for cand in candidates {
-        let abs = root.join(&cand);
-        if abs.exists()
-            && let Ok(rel) = abs.strip_prefix(root)
-        {
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if known.is_empty() || known.contains(&rel_str) {
-                return Some(rel_str);
-            }
+        let rel_str = cand.to_string_lossy().replace('\\', "/");
+        if known.contains(&rel_str) {
+            return Some(rel_str);
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_parse_rust_dependencies() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let root = tmp_dir.path();
+
+        let src_graph = root.join("src/graph");
+        std::fs::create_dir_all(&src_graph).unwrap();
+        std::fs::write(src_graph.join("discovery.rs"), "").unwrap();
+        std::fs::write(src_graph.join("parser.rs"), "").unwrap();
+        std::fs::write(root.join("src/foo.rs"), "").unwrap();
+
+        let content = r#"
+            use crate::graph::discovery::DiscoveryEngine;
+            use crate::graph::parser::LanguageParser;
+            mod foo;
+            use std::collections::HashMap; // external, ignored
+        "#;
+
+        let mut known = HashSet::new();
+        known.insert("src/graph/discovery.rs".to_string());
+        known.insert("src/graph/parser.rs".to_string());
+        known.insert("src/foo.rs".to_string());
+
+        let deps = parse_rust_dependencies(content, root, &known);
+        assert!(deps.contains(&"src/graph/discovery.rs".to_string()));
+        assert!(deps.contains(&"src/graph/parser.rs".to_string()));
+        assert!(deps.contains(&"src/foo.rs".to_string()));
+    }
+
+    #[test]
+    fn test_extract_path() {
+        assert_eq!(extract_path("foo::bar::Baz").as_deref(), Some("foo::bar"));
+        assert_eq!(extract_path("foo::Bar").as_deref(), Some("foo"));
+        assert_eq!(extract_path("crate::foo::Bar").as_deref(), Some("crate::foo"));
+    }
 }

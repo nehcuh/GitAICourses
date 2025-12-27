@@ -34,13 +34,13 @@ GitAI 的“需求对齐”与“守护闭环”要在开发者日常工作流�
 
 ### S1：本地开发者运行 guard（Read-only）
 
-- 开发者在本地运行 `gitai-cli guard`（可选 `--github-issue "#123"` 或 `--github-issue-auto`）。
+- 开发者在本地运行 `gitai guard`（可选 `--github-issue "#123"` 或 `--github-issue-auto`）。
 - guard 自动从 git remote 推断 `owner/repo`；启用 `--github-issue-auto` 时，从 PR body/commit message/branch name 提取 `#123`（多候选可用 `--github-issue-strategy first|fail` 控制）。
 - guard 拉取 Issue 内容，抽取验收标准（AC），把 AC 摘要加入报告。
 
 ### S2：PR 场景写回（Comment）
 
-- CI 或开发者运行 `gitai-cli guard --github-pr 123 --github-comment --github-check`。
+- CI 或开发者运行 `gitai guard --github-pr 123 --github-comment --github-check`。
 - guard 生成报告后，向 PR 发送/更新一条带标记的评论，包含摘要与关键链接。
 
 ### S3：PR 场景拦截（CI exit code）

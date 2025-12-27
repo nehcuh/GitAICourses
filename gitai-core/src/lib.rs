@@ -1,7 +1,6 @@
 pub mod config;
 pub mod error;
 pub mod graph;
-pub mod process;
 
 pub use error::{GitAiError, Result};
 mod provider;

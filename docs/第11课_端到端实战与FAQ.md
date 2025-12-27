@@ -1,8 +1,8 @@
 # 第11课 端到端实战与 FAQ
 
 ## 实战流程
-1. 启动 Web：`cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`（可选持久化 `SCAN_STORE_PATH`，鉴权 `SCAN_INGEST_TOKEN`）。
-2. 启动 MCP：`cargo run -p gitai-cli -- mcp`（或二进制，按需 `--include-git-changes=false`）。
+1. 启动 Web：`cargo run -p gitai -- web --addr 127.0.0.1:8080`（可选持久化 `SCAN_STORE_PATH`，鉴权 `SCAN_INGEST_TOKEN`）。
+2. 启动 MCP：`cargo run -p gitai -- mcp`（或二进制，按需 `--include-git-changes=false`）。
 3. 配置 MCP 客户端（Cursor/Cherry）：使用已编译二进制 + env（OPENGREP/规则/Webhook）。
 4. 调用工具：
    - `scan_opengrep`: 真实扫描/Mock，Webhook 写入 Web。

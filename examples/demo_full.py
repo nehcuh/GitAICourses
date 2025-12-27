@@ -3,11 +3,11 @@
 GitAI Full Demo (MCP -> Web -> Dashboard)
 
 This script demonstrates:
-  1) Start gitai-web (via `gitai-cli web`)
-  2) Start gitai-mcp server (via `gitai-cli mcp`)
+  1) Start gitai-web (via `gitai web`)
+  2) Start gitai-mcp server (via `gitai mcp`)
   3) Call MCP tools (architecture_summary + scan_opengrep)
      - Results are pushed to Web via webhook envs
-  4) Run `gitai-cli guard` and push GuardReport to Web
+  4) Run `gitai guard` and push GuardReport to Web
   5) Query Web endpoints and print dashboard URLs
 
 No third-party dependencies (stdlib only).
@@ -26,6 +26,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -39,7 +40,7 @@ def is_windows() -> bool:
 
 
 def gitai_cli_bin(root: Path) -> Path:
-    exe = "gitai-cli.exe" if is_windows() else "gitai-cli"
+    exe = "gitai.exe" if is_windows() else "gitai"
     return root / "target" / "debug" / exe
 
 
@@ -53,10 +54,10 @@ def ensure_gitai_cli_built(root: Path) -> Path:
         return bin_path
 
     env = os.environ.copy()
-    print("[setup] building gitai-cli (debug)...")
-    run(["cargo", "build", "-p", "gitai-cli"], cwd=root, env=env, check=True)
+    print("[setup] building gitai (debug)...")
+    run(["cargo", "build", "-p", "gitai"], cwd=root, env=env, check=True)
     if not bin_path.exists():
-        raise RuntimeError(f"gitai-cli binary not found after build: {bin_path}")
+        raise RuntimeError(f"gitai binary not found after build: {bin_path}")
     return bin_path
 
 
@@ -151,6 +152,11 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=0, help="Web port (0 = auto)")
     parser.add_argument("--token", default="secret", help="Shared token for demo (default: secret)")
     parser.add_argument("--keep-tmp", action="store_true", help="Do not delete temp directory")
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Exit after running the demo steps (useful for CI/integration tests).",
+    )
     args = parser.parse_args()
 
     root = repo_root()
@@ -160,8 +166,12 @@ def main() -> int:
     base_url = f"http://{args.addr}:{port}"
     token = str(args.token)
 
-    tmp = tempfile.TemporaryDirectory(prefix="gitai-demo-")
-    tmp_path = Path(tmp.name)
+    tmp: Optional[tempfile.TemporaryDirectory] = None
+    if args.keep_tmp:
+        tmp_path = Path(tempfile.mkdtemp(prefix="gitai-demo-"))
+    else:
+        tmp = tempfile.TemporaryDirectory(prefix="gitai-demo-")
+        tmp_path = Path(tmp.name)
     scan_store = tmp_path / "scan.jsonl"
     arch_store = tmp_path / "arch.jsonl"
     guard_store = tmp_path / "guard.jsonl"
@@ -201,7 +211,10 @@ def main() -> int:
         if mcp is not None:
             mcp.terminate()
         if not args.keep_tmp:
-            tmp.cleanup()
+            if tmp is not None:
+                tmp.cleanup()
+            else:
+                shutil.rmtree(tmp_path, ignore_errors=True)
 
     signal.signal(signal.SIGINT, cleanup)
     if hasattr(signal, "SIGTERM"):
@@ -346,6 +359,10 @@ def main() -> int:
     print()
     print(f"[logs] web: {web_log}")
     print(f"[logs] mcp: {mcp_log}")
+
+    if args.no_wait:
+        cleanup()
+        return 0
 
     print()
     print("[done] press Ctrl+C to stop servers")

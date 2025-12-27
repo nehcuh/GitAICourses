@@ -58,13 +58,13 @@ cargo test
 
 ```bash
 # 启动 Web 服务（默认端口 8081）
-cargo run -p gitai-cli -- web
+cargo run -p gitai -- web
 
 # 启动 MCP 服务器（stdio 模式）
-cargo run -p gitai-cli -- mcp
+cargo run -p gitai -- mcp
 
 # 扫描代码
-cargo run -p gitai-cli -- scan ./src
+cargo run -p gitai -- scan ./src
 ```
 
 ---
@@ -86,7 +86,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY gitai-* ./
 
 # 构建二进制
-RUN cargo build --release -p gitai-cli
+RUN cargo build --release -p gitai
 
 # 运行时镜像
 FROM debian:bookworm-slim
@@ -100,7 +100,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # 从构建阶段复制二进制
-COPY --from=builder /app/target/release/gitai-cli /usr/local/bin/gitai
+COPY --from=builder /app/target/release/gitai /usr/local/bin/gitai
 
 # 设置工作目录
 WORKDIR /workspace
@@ -265,7 +265,7 @@ timeout_ms = 30000
 export RUST_LOG=debug
 
 # 运行服务
-cargo run -p gitai-cli -- web
+cargo run -p gitai -- web
 ```
 
 ### 监控指标

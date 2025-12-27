@@ -23,10 +23,18 @@ struct StoryResponse {
 impl DevOpsMockProvider {
     pub fn new(base_url: String) -> Self {
         let base_url = base_url.trim_end_matches('/').to_string();
-        let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        // reqwest's Client::builder().build() may panic on some macOS environments when probing
+        // system proxy settings (system-configuration). Avoid crashing by catching panics and
+        // forcing "no proxy" (we don't need OS proxy auto-detection for a local devtools mock).
+        let client = std::panic::catch_unwind(|| {
+            Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .no_proxy()
+                .build()
+        })
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_else(Client::new);
 
         Self { base_url, client }
     }

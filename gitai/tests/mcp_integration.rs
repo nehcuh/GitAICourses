@@ -1,16 +1,20 @@
-use gitai_mcp::Request;
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// 通过 stdio 驱动 CLI mcp，验证 initialize -> tools/list -> tools/call echo 流程。
 #[test]
 fn mcp_stdio_roundtrip() {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("gitai-cli"));
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("gitai"));
     cmd.arg("mcp");
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     cmd.env("GITAI_ROOT", repo_root());
+
+    assert!(
+        sibling_bin(assert_cmd::cargo::cargo_bin!("gitai"), "gitai-mcp").exists(),
+        "missing gitai-mcp binary next to gitai (expected multi-binary workspace build)"
+    );
 
     let mut child = cmd.spawn().expect("failed to spawn mcp");
     let mut stdin = child.stdin.take().expect("stdin available");
@@ -18,17 +22,22 @@ fn mcp_stdio_roundtrip() {
     let mut reader = BufReader::new(stdout);
 
     // 1) initialize
-    let init_request = Request::new(1, "initialize").with_params(json!({
+    let init_request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
         "protocolVersion": "2024-11-05",
         "clientInfo": { "name": "it-test", "version": "0.0.1" }
-    }));
+        }
+    });
     write_message(&mut stdin, &init_request).expect("write init");
     let init_resp: serde_json::Value = read_message(&mut reader).expect("read init response");
     assert_eq!(init_resp["id"], 1);
     assert!(init_resp["result"].get("protocolVersion").is_some());
 
     // 2) list resources
-    let list_request = Request::new(2, "resources/list");
+    let list_request = json!({"jsonrpc":"2.0","id":2,"method":"resources/list"});
     write_message(&mut stdin, &list_request).unwrap();
     let list_resp: serde_json::Value = read_message(&mut reader).unwrap();
     assert_eq!(list_resp["id"], 2);
@@ -42,8 +51,12 @@ fn mcp_stdio_roundtrip() {
     );
 
     // 3) read one resource
-    let read_request = Request::new(3, "resources/read")
-        .with_params(json!({ "uri": "gitai://docs/project_brief" }));
+    let read_request = json!({
+        "jsonrpc":"2.0",
+        "id":3,
+        "method":"resources/read",
+        "params": { "uri": "gitai://docs/project_brief" }
+    });
     write_message(&mut stdin, &read_request).unwrap();
     let read_resp: serde_json::Value = read_message(&mut reader).unwrap();
     assert_eq!(read_resp["id"], 3);
@@ -53,7 +66,7 @@ fn mcp_stdio_roundtrip() {
     assert!(text.contains("GitAI"));
 
     // 4) list prompts
-    let list_request = Request::new(4, "prompts/list");
+    let list_request = json!({"jsonrpc":"2.0","id":4,"method":"prompts/list"});
     write_message(&mut stdin, &list_request).unwrap();
     let list_resp: serde_json::Value = read_message(&mut reader).unwrap();
     assert_eq!(list_resp["id"], 4);
@@ -67,10 +80,15 @@ fn mcp_stdio_roundtrip() {
     );
 
     // 5) call echo
-    let call_request = Request::new(5, "tools/call").with_params(json!({
-        "name": "echo",
-        "arguments": { "message": "hello-cli" }
-    }));
+    let call_request = json!({
+        "jsonrpc":"2.0",
+        "id":5,
+        "method":"tools/call",
+        "params": {
+            "name": "echo",
+            "arguments": { "message": "hello-cli" }
+        }
+    });
     write_message(&mut stdin, &call_request).unwrap();
     let call_resp: serde_json::Value = read_message(&mut reader).unwrap();
     assert_eq!(call_resp["id"], 5);
@@ -101,7 +119,16 @@ fn repo_root() -> String {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     crate_dir
         .parent()
-        .unwrap_or_else(|| crate_dir.as_path())
+        .unwrap_or(crate_dir.as_path())
         .to_string_lossy()
         .to_string()
+}
+
+fn sibling_bin(gitai_bin: &Path, name: &str) -> PathBuf {
+    let dir = gitai_bin.parent().unwrap_or(Path::new("."));
+    let mut candidate = dir.join(name);
+    if cfg!(windows) {
+        candidate.set_extension("exe");
+    }
+    candidate
 }

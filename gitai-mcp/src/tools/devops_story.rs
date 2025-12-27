@@ -45,14 +45,12 @@ impl FetchDevOpsStoryTool {
         let mut providers: Vec<Arc<dyn RequirementProvider>> = Vec::new();
 
         // GitHub Provider (如果配置了 GITHUB_TOKEN 和 GITHUB_REPOSITORY)
-        if std::env::var("GITHUB_TOKEN").is_ok() {
-            if let Ok(repo_str) = std::env::var("GITHUB_REPOSITORY") {
-                if let Ok(repo) = RepoRef::parse(&repo_str) {
-                    if let Ok(client) = GitHubClient::from_env() {
-                        providers.push(Arc::new(GitHubIssueProvider::new(client, repo)));
-                    }
-                }
-            }
+        if std::env::var("GITHUB_TOKEN").is_ok()
+            && let Ok(repo_str) = std::env::var("GITHUB_REPOSITORY")
+            && let Ok(repo) = RepoRef::parse(&repo_str)
+            && let Ok(client) = GitHubClient::from_env()
+        {
+            providers.push(Arc::new(GitHubIssueProvider::new(client, repo)));
         }
 
         // Mock DevOps Provider (如果配置了 DEVOPS_MOCK_URL)

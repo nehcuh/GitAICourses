@@ -184,7 +184,7 @@ create_label "priority:P1" "d93f0b" "Should-have / medium priority"
 create_label "priority:P2" "fbca04" "Nice-to-have / low priority"
 
 create_label "area:github" "0366d6" "GitHub API integration"
-create_label "area:cli" "0e8a16" "CLI (gitai-cli)"
+create_label "area:cli" "0e8a16" "CLI (gitai)"
 create_label "area:mcp" "5319e7" "MCP server/tools"
 create_label "area:core" "0052cc" "Core domain models/logic"
 create_label "area:docs" "0075ca" "Documentation"
@@ -485,7 +485,7 @@ cat >"$body_gh_009" <<'EOF'
 - [ ] 示例 workflow：
   - `on: pull_request`
   - `permissions: contents: read, pull-requests: write, issues: write, checks: write`
-  - build + run guard（可用 `cargo run -p gitai-cli -- guard --github-comment --github-check ...`）
+  - build + run guard（可用 `cargo run -p gitai -- guard --github-comment --github-check ...`）
   - 传入 PR number（从 event JSON 或 env）
 - [ ] 常见问题：token 权限不足、fork PR 权限限制、限流
 

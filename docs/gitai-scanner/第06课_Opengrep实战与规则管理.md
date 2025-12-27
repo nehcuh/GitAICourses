@@ -30,8 +30,8 @@
 
 ## 从零到一实践步骤
 1) 克隆规则并配置环境变量（如上）。
-2) 启动 MCP：`cargo run -p gitai-cli -- mcp --once`，发起 `scan_opengrep` 请求，确认返回包含真实规则 ID。
-3) 启动 Web：`cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`，通过 `/scan/submit` 提交代码段，检查 `/scan/results` 是否出现 semgrep 规则。
+2) 启动 MCP：`cargo run -p gitai -- mcp --once`，发起 `scan_opengrep` 请求，确认返回包含真实规则 ID。
+3) 启动 Web：`cargo run -p gitai -- web --addr 127.0.0.1:8080`，通过 `/scan/submit` 提交代码段，检查 `/scan/results` 是否出现 semgrep 规则。
 4) 开启 webhook：`export SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest`，如需鉴权则设置 `SCAN_INGEST_TOKEN` 并在 MCP 环境/请求中附带 token。
 5) 故障排查：若返回 fallback，检查 `OPENGREP_BIN` 可执行权限、规则目录是否存在、CLI 输出是否为 semgrep JSON。
 

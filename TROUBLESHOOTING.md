@@ -21,7 +21,7 @@
 
 **症状**：
 ```bash
-cargo run -p gitai-cli -- web
+cargo run -p gitai -- web
 # 报错：Address already in use
 ```
 
@@ -87,7 +87,7 @@ cargo run -p gitai-cli -- web
 4. 查看详细的扫描日志：
    ```bash
    export RUST_LOG=debug
-   cargo run -p gitai-cli -- scan ./src
+   cargo run -p gitai -- scan ./src
    ```
 
 ### Tree-sitter 解析失败
@@ -257,7 +257,7 @@ cargo clippy
 
 ```bash
 export RUST_LOG=debug
-cargo run -p gitai-cli -- web
+cargo run -p gitai -- web
 ```
 
 ### 提交 Issue

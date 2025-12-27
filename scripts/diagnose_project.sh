@@ -23,7 +23,7 @@ echo ""
 echo "各模块代码行数 (LoC):"
 echo "----------------------------------------"
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate" ]; then
         # 计算总行数
         total_lines=$(find "$crate/src" -name "*.rs" -type f -exec cat {} \; | wc -l)
@@ -55,7 +55,7 @@ echo ""
 echo "各模块的外部依赖数量:"
 echo "----------------------------------------"
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -f "$crate/Cargo.toml" ]; then
         # 统计外部依赖（不包括 workspace 内部的）
         dep_count=$(grep -E '^(\w+)|^(\w+)\s*=' "$crate/Cargo.toml" | wc -l)
@@ -75,7 +75,7 @@ echo ""
 echo "检查潜在的循环依赖..."
 echo "----------------------------------------"
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -f "$crate/Cargo.toml" ]; then
         # 查找对其他 gitai- 模块的依赖
         internal_deps=$(grep -hE 'gitai-(core|scanner|web|cli|mcp|github|devtools)\s*=' "$crate/Cargo.toml" | sed 's/.*=//' | sort -u)
@@ -110,7 +110,7 @@ echo "使用 clippy 检查代码质量..."
 echo "----------------------------------------"
 
 # 对每个模块运行 clippy
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate" ]; then
         echo ""
         echo "📦 $crate:"
@@ -154,7 +154,7 @@ echo "----------------------------------------"
 total_test_lines=0
 total_src_lines=0
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate" ]; then
         # 统计测试代码行数
         test_lines=$(find "$crate/tests" -name "*.rs" -type f -exec cat {} \; 2>/dev/null | wc -l || echo "0")
@@ -234,7 +234,7 @@ echo "计算圈复杂度 (Cyclomatic Complexity)..."
 echo "----------------------------------------"
 
 # 简单估算：统计函数和控制流语句
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate/src" ]; then
         # 统计函数数量
         function_count=$(grep -rhE '^\s*(pub\s+)?(async\s+)?fn\s+\w+' "$crate/src" --include="*.rs" | wc -l)
@@ -283,7 +283,7 @@ echo "----------------------------------------"
 # 统计 pub use 语句（跨模块的内部使用）
 cross_module_uses=0
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate/src" ]; then
         # 统计 pub use 语句
         pub_uses=$(grep -rh "pub use.*gitai-" "$crate/src" --include="*.rs" | wc -l)
@@ -324,7 +324,7 @@ echo "----------------------------------------"
 total_apis=0
 documented_apis=0
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate/src" ]; then
         # 统计 pub fn/pub struct/pub enum/pub mod
         pub_items=$(grep -rhE '^\s*(pub\s+) (fn|struct|enum|mod)' "$crate/src" --include="*.rs" | wc -l)
@@ -404,7 +404,7 @@ echo "========================================"
 total_lo_files=0
 total_high_complexity=0
 
-for crate in gitai-core gitai-scanner gitai-web gitai-cli gitai-mcp gitai-github gitai-devtools; do
+for crate in gitai-core gitai-scanner gitai-web gitai gitai-mcp gitai-github gitai-devtools; do
     if [ -d "$crate/src" ]; then
         # 检查是否有过长的文件（>500 行）
         large_files=$(find "$crate/src" -name "*.rs" -exec awk 'NR>500 {print FILENAME}' {} \; | wc -l)

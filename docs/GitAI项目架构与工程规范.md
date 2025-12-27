@@ -123,7 +123,7 @@ LLM 可调用的原子能力列表：
      `upstream_symbols/downstream_symbols`（同时保留文件级 upstream/downstream 便于兼容）。
    - 自动扫描：`auto: true` + `root` 可自动扫描多语言依赖（Rust/JS/TS/Python/Java），并可选自动收集
      `git status --porcelain -uall` 的变更文件（`include_git_changes`，CLI：
-     `gitai-cli mcp --include-git-changes=false`）。
+     `gitai mcp --include-git-changes=false`）。
    - 大仓库保护：`auto_limit`、`auto_max_file_bytes`、`auto_max_total_bytes`、`auto_max_parse_ms` 命中后仅返回
      `auto_summary`（`auto_files=[]` 且 `auto_summary.truncated=true`），避免返回不完整图导致误判。
    - 返回：Text（人类可读摘要） + Text（JSON：impact + auto_summary 等结构化数据）。

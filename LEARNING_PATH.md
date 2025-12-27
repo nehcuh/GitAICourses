@@ -141,7 +141,7 @@
 
 **相关课程文档**：
 - `docs/gitai-mcp/` - MCP 协议和 AI 集成
-- `docs/gitai-cli/第10课_CLI与MCP集成.md` - CLI 与 MCP 集成
+- `docs/gitai/第10课_CLI与MCP集成.md` - CLI 与 MCP 集成
 
 ---
 
@@ -234,7 +234,7 @@
 | **gitai-core** | `docs/gitai-core/` | AST 解析、依赖分析、错误处理 |
 | **gitai-scanner** | `docs/gitai-scanner/` | Tree-sitter、正则匹配、规则引擎、Opengrep |
 | **gitai-web** | `docs/gitai-web/` | Axum、SSE、状态管理、鉴权 |
-| **gitai-cli** | `docs/gitai-cli/` | 命令行参数、集成测试 |
+| **gitai** | `docs/gitai/` | 命令行参数、集成测试 |
 | **gitai-mcp** | （待补充） | MCP 协议、AI 集成 |
 | **gitai-github** | （待补充） | GitHub API、Webhook |
 
@@ -301,7 +301,7 @@ A：通过实践项目和测试来验证。
 - **gitai-core**: `docs/gitai-core/`
 - **gitai-scanner**: `docs/gitai-scanner/`
 - **gitai-web**: `docs/gitai-web/`
-- **gitai-cli**: `docs/gitai-cli/`
+- **gitai**: `docs/gitai/`
 - **gitai-mcp**: `docs/gitai-mcp/`
 - **gitai-github**: `docs/gitai-github/`
 

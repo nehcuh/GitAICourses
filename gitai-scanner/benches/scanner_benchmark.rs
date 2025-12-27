@@ -1,6 +1,6 @@
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use gitai_scanner::{PipelineConfig, RemoteScanMode, ScanInputs, scan_pipeline};
-use std::io::Write as _;
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use gitai_scanner::{PipelineConfig, ScanInputs, scan_pipeline};
+use std::hint::black_box;
 
 /// 基准测试: 单文件扫描
 fn bench_scan_single_file(c: &mut Criterion) {

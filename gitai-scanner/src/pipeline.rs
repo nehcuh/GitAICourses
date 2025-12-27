@@ -43,13 +43,13 @@
 //! # }
 //! ```
 
+use crate::remote_sast::{
+    SastClient, SastScanInput, SastScanRequest, remote_sast_fallback_finding,
+};
 use crate::{
     GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, SuppressedFinding, Vulnerability,
 };
 use gitai_core::ScanEnvelopeV1;
-use gitai_devtools::sast::{
-    SastClient, SastScanInput, SastScanRequest, remote_sast_fallback_finding,
-};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use thiserror::Error;

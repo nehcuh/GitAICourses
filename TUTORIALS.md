@@ -77,10 +77,10 @@ cargo build --release
 
 ```bash
 # 扫描当前目录
-cargo run -p gitai-cli -- scan .
+cargo run -p gitai -- scan .
 
 # 查看扫描结果
-cargo run -p gitai-cli -- scan . | jq '.findings | length'
+cargo run -p gitai -- scan . | jq '.findings | length'
 ```
 
 ---
@@ -188,7 +188,7 @@ fn main() {
 | 扫描存储与鉴权 | `docs/gitai-web/第07课_扫描存储与鉴权.md` |
 | Axum 健康检查 | `docs/gitai-web/第08课_Axum健康检查与启动流程.md` |
 | Dashboard SSE | `docs/gitai-web/第09课_Dashboard实时过滤与SSE.md` |
-| CLI 与 MCP 集成 | `docs/gitai-cli/第10课_CLI与MCP集成.md` |
+| CLI 与 MCP 集成 | `docs/gitai/第10课_CLI与MCP集成.md` |
 
 ---
 

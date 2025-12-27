@@ -18,14 +18,14 @@
 - 样式与交互：内嵌 `<style>`/`<script>`，SSE 连接、去重合并、筛选。
 
 ## 实战步骤
-1. 启动 Web：`cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`
+1. 启动 Web：`cargo run -p gitai -- web --addr 127.0.0.1:8080`
 2. 浏览器打开 `http://127.0.0.1:8080/scan/dashboard`
 3. 提交扫描 `/scan/submit` 或 Webhook `/scan/ingest`，观察实时卡片更新；使用过滤输入筛选结果。
 4. 切换 `View: History (by run)`，选择某个 run，查看该次扫描的历史结果。
 5. 点击右侧「AI 修复建议」：前端会 `POST /scan/suggest_fix`，显示 prompt 与代码片段（仅生成提示，不会直接改代码）。
 
 ## 从零到一实践步骤
-1) 启动 Web 并开启持久化（可选）：`SCAN_STORE_PATH=/tmp/scan_results.jsonl cargo run -p gitai-cli -- web --addr 127.0.0.1:8080`。
+1) 启动 Web 并开启持久化（可选）：`SCAN_STORE_PATH=/tmp/scan_results.jsonl cargo run -p gitai -- web --addr 127.0.0.1:8080`。
 2) 打开 Dashboard：`http://127.0.0.1:8080/scan/dashboard`，确认初始加载的历史记录显示正常。
 3) 提交新的扫描（submit 或 ingest），观察页面实时新增卡片；尝试 severity/path/q 过滤。
 4) 若启用鉴权（`SCAN_INGEST_TOKEN`），确保前端请求带 token（或只在服务器端 ingest）。

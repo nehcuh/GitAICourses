@@ -1,0 +1,22 @@
+[package]
+name = "gitai-services"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gitai-core = { path = "../gitai-core" }
+gitai-io = { path = "../gitai-io" }
+gitai-scanner = { path = "../gitai-scanner" }
+
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]

@@ -70,7 +70,7 @@ check_dependencies() {
 build_gitai() {
     log_info "构建 GitAI..."
 
-    if [ ! -f "target/debug/gitai-cli" ]; then
+    if [ ! -f "target/debug/gitai" ]; then
         cargo build --quiet || {
             log_fail "构建失败"
             exit 1

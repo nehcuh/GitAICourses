@@ -22,7 +22,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[1/4] start web server at $ADDR"
-SCAN_STORE_PATH="$SCAN_STORE" ARCH_STORE_PATH="$ARCH_STORE" cargo run -p gitai-cli -- web --addr "$ADDR" >/tmp/gitai-web.log 2>&1 &
+SCAN_STORE_PATH="$SCAN_STORE" ARCH_STORE_PATH="$ARCH_STORE" cargo run -p gitai -- web --addr "$ADDR" >/tmp/gitai-web.log 2>&1 &
 WEB_PID=$!
 sleep 2
 
@@ -33,7 +33,7 @@ echo "[3/4] post architecture graph via webhook"
 coproc MCP {
   ARCH_WEBHOOK_URL="http://$ADDR/arch/graph" \
   SCAN_WEBHOOK_URL="http://$ADDR/scan/ingest" \
-  cargo run -p gitai-cli -- mcp 2>/tmp/gitai-mcp.log
+  cargo run -p gitai -- mcp 2>/tmp/gitai-mcp.log
 }
 MCP_PID=$!
 

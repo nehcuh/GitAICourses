@@ -9,7 +9,7 @@
 ```mermaid
 flowchart LR
     subgraph CLI & MCP
-        A[gitai-cli\nCLI 入口/命令调度]
+        A[gitai\nCLI 入口/命令调度]
         B[gitai-mcp\nMCP 协议层 + Tools]
     end
 
@@ -45,7 +45,7 @@ flowchart LR
 - `gitai-scanner`：安全规则与检测（硬编码凭据、SQLi、XSS 等）。
 - `gitai-github`：GitHub API Client（Issue/PR 读取、AC 抽取、PR comment/Check Run 写回所需 API）。
 - `gitai-web`：Axum/SSE 服务层，承载仪表盘与可视化接口。
-- `gitai-cli`：命令入口（mcp/web/guard），负责本地/CI 场景的 guard runner 与写回。
+- `gitai`：命令入口（mcp/web/guard），负责本地/CI 场景的 guard runner 与写回。
 - `gitai-devtools`：模拟 DevOps 平台，支撑需求对齐与集成演示。
 
 ## 产品需求梳理
@@ -57,7 +57,7 @@ flowchart LR
 - **前端路线**：当前为内嵌 HTML/JS Dashboard（SSE）；可选扩展为 Vue 3 + TypeScript + Vite。
 
 ## 当前进展与下一步
-- 已完成：MCP 协议握手、Tools/Resources/Prompts 注册（含 `resources/*`、`prompts/*` 最小实现）、stdio 传输层；多语言自动依赖解析 + 影响分析；opengrep/semgrep-rules 扫描（不可用时 fallback）；GitHub Issue 需求对齐（`RequirementContext`/AC 抽取、`github_issue_context` tool）；`gitai-cli guard`（扫描→结构→需求→修复建议→决策）；PR comment 幂等写回 + Check Run 写回；GitHub Actions 示例 workflow；Axum 仪表盘（历史+实时 SSE）、扫描/架构/guard 持久化与鉴权、并发/速率/超时限制；基础请求日志（tracing）；架构可视化（`/arch/dashboard` SVG 预览 + Mermaid 源码）；AI 工作流示例脚本 `scripts/demo_workflow.sh`；JSONL 校验工具。
+- 已完成：MCP 协议握手、Tools/Resources/Prompts 注册（含 `resources/*`、`prompts/*` 最小实现）、stdio 传输层；多语言自动依赖解析 + 影响分析；opengrep/semgrep-rules 扫描（不可用时 fallback）；GitHub Issue 需求对齐（`RequirementContext`/AC 抽取、`github_issue_context` tool）；`gitai guard`（扫描→结构→需求→修复建议→决策）；PR comment 幂等写回 + Check Run 写回；GitHub Actions 示例 workflow；Axum 仪表盘（历史+实时 SSE）、扫描/架构/guard 持久化与鉴权、并发/速率/超时限制；基础请求日志（tracing）；架构可视化（`/arch/dashboard` SVG 预览 + Mermaid 源码）；AI 工作流示例脚本 `scripts/demo_workflow.sh`；JSONL 校验工具。
 - 进行中/待办：规则进一步拓展（弱口令、更多语言特征）、生产级治理补充熔断/超时/指标上报、课程文档持续对齐。
 
 ### 短期待办（按优先级）
@@ -69,8 +69,8 @@ flowchart LR
 ### MCP 客户端排障（速查）
 - 协议版本不匹配：服务端已放宽校验，客户端若提示版本不一致，确认 CLI 版本或显式设置 `--protocol-version=2024-11-05`。
 - ENV 缺失：真实扫描需 `OPENGREP_BIN`、规则目录（默认 `~/.cache/semgrep-rules`）；Webhook 需 `SCAN_WEBHOOK_URL`；架构/扫描鉴权分别用 `ARCH_TOKEN`、`SCAN_INGEST_TOKEN`。
-- Guard→Web：如需把 `gitai-cli guard` 的报告写入 Web（`/guard/ingest`），设置 `GUARD_WEBHOOK_URL`（可选 `GUARD_INGEST_TOKEN`）。
-- 路径错误：MCP 配置中的 `command/args/cwd` 必须指向已编译的 `gitai-cli`；stdio 模式无需额外 socket。
+- Guard→Web：如需把 `gitai guard` 的报告写入 Web（`/guard/ingest`），设置 `GUARD_WEBHOOK_URL`（可选 `GUARD_INGEST_TOKEN`）。
+- 路径错误：MCP 配置中的 `command/args/cwd` 必须指向已编译的 `gitai`；stdio 模式无需额外 socket。
 - `scan_opengrep` 调用提示：`code` 非空时直接扫描片段；如需读取文件/目录请设 `scan_file=true`，`code` 可为空但必须指定 `path`（文件或源代码目录）。
 - 架构自动推送：如需 MCP 将架构图推送到 Web `/arch/graph`，设置 `ARCH_WEBHOOK_URL`（可选 `ARCH_WEBHOOK_AUTH` 作为 body.auth）；否则需手动调用 Web 接口。
 - JSONL 持久化损坏：使用 `validate_jsonl` 工具检查 `SCAN_STORE_PATH`/`ARCH_STORE_PATH`/`GUARD_STORE_PATH` 文件。
@@ -80,7 +80,7 @@ flowchart LR
 {
   "mcpServers": {
     "gitai": {
-      "command": "/path/to/gitai-cli",
+      "command": "/path/to/gitai",
       "args": ["mcp", "--include-git-changes"],
       "env": {
         "cwd": "/your/repo",

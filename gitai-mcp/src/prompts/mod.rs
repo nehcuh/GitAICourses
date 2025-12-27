@@ -142,7 +142,7 @@ impl Prompt for SecureFixPrompt {
             text.push_str(findings.trim());
             text.push_str("\n```\n");
         } else {
-            text.push_str("Findings (missing): call `scan_opengrep` or run `gitai-cli guard`.\n");
+            text.push_str("Findings (missing): call `scan_opengrep` or run `gitai guard`.\n");
         }
 
         Ok(GetPromptResult {

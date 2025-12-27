@@ -1,10 +1,10 @@
-# GitHub Actions：运行 `gitai-cli guard`（PR Comment + Check Run + 拦截）
+# GitHub Actions：运行 `gitai guard`（PR Comment + Check Run + 拦截）
 
 本文档对应示例工作流：`.github/workflows/gitai_guard.yml`。
 
 ## 目标
 
-- PR 触发运行 `gitai-cli guard`
+- PR 触发运行 `gitai guard`
 - 自动发现 PR 变更文件（优先 `git status`，为空时使用 PR files API）
 - 需求对齐（可选）：从 PR body / commit message / branch name 推断 `#123`，并拉取 Issue 作为 `RequirementContext`
 - 写回：把 Guard 摘要写回 PR Comment（幂等更新，避免刷屏）

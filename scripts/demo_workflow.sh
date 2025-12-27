@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # demo: git diff -> architecture_summary -> scan_opengrep -> fetch scan results
-# prerequisites: gitai-cli built, web running (or use curl to start)
+# prerequisites: gitai built, web running (or use curl to start)
 
 ROOT="${ROOT:-$(pwd)}"
-MCP_BIN="${MCP_BIN:-$ROOT/target/debug/gitai-cli}"
+MCP_BIN="${MCP_BIN:-$ROOT/target/debug/gitai}"
 WEB_ADDR="${WEB_ADDR:-127.0.0.1:8080}"
 AUTH_TOKEN="${AUTH_TOKEN:-}"
 

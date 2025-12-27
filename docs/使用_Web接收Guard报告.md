@@ -1,6 +1,6 @@
 # 使用 Web 接收 Guard 报告（/guard）
 
-> 目标：把 `gitai-cli guard` 的输出（`GuardReport` JSON）写入 `gitai-web`，并在 Web 中查看历史记录与实时更新。
+> 目标：把 `gitai guard` 的输出（`GuardReport` JSON）写入 `gitai-web`，并在 Web 中查看历史记录与实时更新。
 
 ## 1. Web 端接口
 
@@ -27,14 +27,14 @@
 ```bash
 export GUARD_STORE_PATH=/tmp/guard_reports.jsonl
 # export GUARD_INGEST_TOKEN=secret_if_needed
-cargo run -p gitai-cli -- web --addr 127.0.0.1:8080
+cargo run -p gitai -- web --addr 127.0.0.1:8080
 ```
 
 运行 Guard 并推送到 Web：
 ```bash
 export GUARD_WEBHOOK_URL=http://127.0.0.1:8080/guard/ingest
 # export GUARD_INGEST_TOKEN=secret_if_needed
-cargo run -p gitai-cli -- guard
+cargo run -p gitai -- guard
 ```
 
 查看：

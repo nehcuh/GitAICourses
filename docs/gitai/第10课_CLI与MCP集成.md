@@ -1,7 +1,7 @@
 # 第10课 CLI 与 MCP 集成
 
 ## 知识点与目标
-- CLI 命令：`gitai-cli mcp`、`gitai-cli web`，日志级别配置。
+- CLI 命令：`gitai mcp`、`gitai web`，日志级别配置。
 - MCP 侧参数：`--include-git-changes`（默认 true，控制架构工具自动采集 git 变更）。
 - 启动方式：cargo run vs 已编译二进制（推荐在 MCP 客户端配置使用二进制）。
 - 环境变量透传：OPENGREP/规则路径/Webhook/Ingest token。
@@ -11,7 +11,7 @@
 {
   "mcpServers": {
     "gitai": {
-      "command": "/path/to/target/debug/gitai-cli",
+      "command": "/path/to/target/debug/gitai",
       "args": ["mcp", "--include-git-changes"],
       "env": {
         "cwd": "/path/to/repo",
@@ -26,7 +26,7 @@
 ```
 
 ## 代码定位
-- `gitai-cli/src/main.rs`: `--include-git-changes` 下传到架构工具注册。
+- `gitai/src/main.rs`: `--include-git-changes` 下传到架构工具注册。
 - MCP 配置示例见 README。
 
 ## 提交提示

@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 # 本地 crate
 gitai-core = { path = "../gitai-core" }
-gitai-devtools = { path = "../gitai-devtools" }
+gitai-io = { path = "../gitai-io" }
 
 # 异步运行时
 tokio.workspace = true
@@ -29,6 +29,9 @@ thiserror.workspace = true
 # 日志
 tracing.workspace = true
 
+# HTTP 客户端（remote SAST）
+reqwest.workspace = true
+
 # 系统路径
 dirs = "4.0"
 
@@ -45,6 +48,7 @@ version = "3.13.0"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 criterion.workspace = true
+axum.workspace = true
 
 [[bench]]
 name = "scanner_benchmark"

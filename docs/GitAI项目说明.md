@@ -85,7 +85,7 @@ gitai-monorepo/
 ├── gitai-mcp/              # MCP 协议层, Tool 定义
 ├── gitai-scanner/          # Opengrep 封装, Tree-sitter 解析
 ├── gitai-web/              # Axum Web Server, WebSocket
-├── gitai-cli/              # 命令行入口 (main.rs)
+├── gitai/                  # 命令行入口 (main.rs)
 └── gitai-devtools/         # 模拟外部 DevOps API 的辅助工具
 ```
 

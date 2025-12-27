@@ -15,6 +15,7 @@
 pub mod config;
 pub mod error;
 pub mod handshake;
+pub mod path_input;
 pub mod prompt;
 pub mod prompts;
 pub mod protocol;
@@ -46,6 +47,7 @@ pub use tool::{
 };
 pub use tools::{
     ArchitectureGraphTool, ArchitectureTool, EchoTool, FetchDevOpsStoryTool,
-    GitHubIssueContextTool, JsonlValidateTool, MockScanTool, SuggestFixTool,
+    GitHubIssueContextTool, IdeGuardTool, JsonlValidateTool, MockScanTool, PatchValidateTool,
+    SuggestFixTool,
 };
 pub use transport::StdioTransport;

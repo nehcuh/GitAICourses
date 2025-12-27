@@ -7,7 +7,7 @@
 ## 核心功能
 
 ### 1. 自动识别需求
-`gitai-cli guard` 会尝试从以下来源推断关联的 Issue：
+`gitai guard` 会尝试从以下来源推断关联的 Issue：
 - **Git Branch**: `feat/issue-123-login` -> `#123`
 - **Commit Message**: `feat: login (fixes #123)` -> `#123`
 - **GitHub PR Body**: `Closes #123` (仅在 GitHub Actions 环境或提供 `--github-pr` 时)
@@ -33,10 +33,10 @@
 ```bash
 export GITHUB_TOKEN=ghp_...
 # 显式指定 repo 和 issue
-gitai-cli guard --github-repo owner/repo --github-issue 123
+gitai guard --github-repo owner/repo --github-issue 123
 
 # 或自动推断（需在 git 仓库内）
-gitai-cli guard --github-issue-auto
+gitai guard --github-issue-auto
 ```
 
 ### MCP 工具集成
@@ -59,8 +59,8 @@ steps:
   - uses: actions/checkout@v3
   - name: Run GitAI Guard
     run: |
-      # 假设已下载 gitai-cli
-      ./gitai-cli guard \
+      # 假设已下载 gitai
+      ./gitai guard \
         --github-issue-auto \
         --github-comment \
         --fail-on high

@@ -2,7 +2,8 @@
 
 use async_trait::async_trait;
 use gitai_core::{ScanEnvelopeV1, Severity};
-use gitai_scanner::{PipelineConfig, RemoteScanMode, ScanInputs, Vulnerability, scan_pipeline};
+use gitai_scanner::{ScanInputs, Vulnerability};
+use gitai_services::scan::scan_inputs;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -12,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::{
     error::{McpError, Result},
+    path_input::normalize_path_input,
     tool::{CallToolResult, InputSchema, Tool, ToolContent, ToolInfo},
 };
 
@@ -91,19 +93,10 @@ impl Tool for MockScanTool {
         // 推断 .gitaiignore root
         let ignore_root = infer_ignore_root();
 
-        // 构造 Pipeline 配置
-        let config = PipelineConfig {
-            remote_mode: RemoteScanMode::Auto,
-            remote_client: None, // Pipeline 会尝试从环境变量创建
-            ignore_root,
-        };
-
-        // 执行统一扫描 Pipeline
-        let pipeline_result = scan_pipeline(inputs, config)
+        // 执行统一扫描（通过 services 统一封装）
+        let envelope = scan_inputs(inputs, ignore_root)
             .await
             .map_err(|e| McpError::InternalError(e.to_string()))?;
-
-        let envelope = pipeline_result.envelope;
 
         // Webhook 推送（如果配置）
         // Note: put the status near the top of summary (many MCP clients truncate long output).
@@ -220,6 +213,7 @@ fn prepare_inputs(
         ));
     };
 
+    let path_str = normalize_path_input(&path_str);
     let path_buf = std::path::PathBuf::from(&path_str);
     if !path_buf.exists() {
         return Err(McpError::InvalidParams(format!("path does not exist: {path_str}")));

@@ -2,11 +2,13 @@
 resolver = "2"
 members = [
     "gitai-core",
+    "gitai-io",
     "gitai-github",
     "gitai-mcp",
     "gitai-scanner",
+    "gitai-services",
     "gitai-web",
-    "gitai-cli",
+    "gitai",
     "gitai-devtools",
 ]
 
@@ -60,7 +62,9 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 clap = { version = "4.5.53", features = ["derive", "env"] }
 
 # HTTP 客户端
-reqwest = { version = "0.12.24", features = ["json"] }
+# NOTE: Disable macOS system proxy integration (system-configuration) to avoid runtime panics
+# in restricted/sandboxed environments; keep minimal TLS+JSON features.
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
 
 # 并发工具
 dashmap = "7.0.0-rc2"

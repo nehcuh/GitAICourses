@@ -1,25 +1,19 @@
 use async_trait::async_trait;
 use gitai_core::RequirementContext;
-use gitai_core::graph::ast_parser::AstParser;
-use gitai_core::graph::discovery::{AutoDiscoveryGuardrails, DiscoveryEngine};
-use gitai_core::graph::parser::{BasicRegexParser, LanguageParser};
-use gitai_core::graph::{SourceGraph, build_analyzer};
 use gitai_scanner::Vulnerability;
-use serde::{Deserialize, Serialize};
+use gitai_services::suggest_fix::{DepContext, SuggestFixInput, SuggestFixMode, suggest_fix};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 use crate::{
-    config::PromptsConfig,
     error::{McpError, Result},
+    path_input::normalize_path_input,
     tool::{CallToolResult, InputSchema, Tool, ToolContent, ToolInfo},
 };
 
 const MAX_VULNS: usize = 50;
-const MAX_SNIPPET_LEN: usize = 4_096;
 
 pub struct SuggestFixTool;
 
@@ -45,12 +39,6 @@ struct SuggestRequest {
     mode: Option<String>,
     resolve_downstream: Option<bool>,
     root: Option<String>,
-}
-
-#[derive(Deserialize, Serialize, Clone)]
-struct DepContext {
-    upstream: Option<Vec<String>>,
-    downstream: Option<Vec<String>>,
 }
 
 #[async_trait]
@@ -136,346 +124,32 @@ impl Tool for SuggestFixTool {
             )));
         }
 
-        let lang = req.language.take();
-        let mode = req.mode.take().unwrap_or_else(|| "both".to_string());
-        let resolve_down = req.resolve_downstream.unwrap_or(false);
-        let mut snippets = sanitize_snippets(req.code_snippets.take());
-        let mut dependencies = req.dependencies.take().unwrap_or_default();
-
-        // Prepare downstream analyzer if requested
-        let impact_analyzer = if resolve_down {
-            let root = if let Some(ref r) = req.root {
-                PathBuf::from(r)
-            } else {
-                find_project_root().unwrap_or_else(|| PathBuf::from("."))
-            };
-
-            let mut engine = DiscoveryEngine::new(1000, AutoDiscoveryGuardrails::default());
-            // Register parsers
-            engine.register_parser(Arc::new(BasicRegexParser::new()));
-            engine.register_parser(Arc::new(AstParser::new()));
-
-            let result = engine.discover(root.to_str().unwrap_or("."));
-            let mut graph = SourceGraph::new();
-            for f in result.files {
-                for dep in f.deps {
-                    graph.add_edge(f.file.clone(), dep);
-                }
-            }
-            Some(build_analyzer(&graph))
-        } else {
-            None
-        };
-
-        // Automatic context gathering
-        for v in &req.vulnerabilities {
-            let file_path = &v.location.file;
-
-            // 1. Gather code snippet if missing
-            let has_snippet = snippets.as_ref().is_some_and(|m| m.contains_key(file_path));
-            if !has_snippet && let Some(snip) = read_snippet(file_path, v.location.line) {
-                let map = snippets.get_or_insert_with(HashMap::new);
-                map.insert(file_path.clone(), snip);
-            }
-
-            // 2. Gather dependencies (Upstream & Downstream)
-            // Ensure entry exists
-            let entry = dependencies
-                .entry(file_path.clone())
-                .or_insert_with(|| DepContext { upstream: None, downstream: None });
-
-            // Upstream
-            if entry.upstream.is_none()
-                && let Some(deps) = get_imports(file_path)
-            {
-                entry.upstream = Some(deps);
-            }
-
-            // Downstream
-            if let Some(analyzer) = &impact_analyzer
-                && entry.downstream.is_none()
-            {
-                // The file path in vulnerability might need normalization to match discovery result
-                // (DiscoveryEngine uses relative paths from root).
-
-                // Exact match first.
-                if let Some(impact) = analyzer.impact(file_path) {
-                    entry.downstream = Some(impact.upstream);
-                } else {
-                    // If file_path is absolute, strip root to get the relative path.
-                    let root = if let Some(r) = &req.root {
-                        PathBuf::from(r)
-                    } else {
-                        find_project_root().unwrap_or_else(|| PathBuf::from("."))
-                    };
-                    let p = Path::new(file_path);
-                    if p.is_absolute()
-                        && let Ok(rel) = p.strip_prefix(&root)
-                    {
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        if let Some(impact) = analyzer.impact(&rel_str) {
-                            entry.downstream = Some(impact.upstream);
-                        }
-                    }
-                }
-            }
-        }
-
-        let dependencies = if dependencies.is_empty() { None } else { Some(dependencies) };
-
-        let summary = render_summary(&req.vulnerabilities, lang.as_deref());
-        let prompt = render_prompt(
-            &req.vulnerabilities,
-            &snippets,
-            &dependencies,
-            &req.requirements,
-            lang.as_deref(),
-        );
+        let mode = SuggestFixMode::parse(req.mode.as_deref());
+        let out = suggest_fix(SuggestFixInput {
+            vulnerabilities: req.vulnerabilities,
+            code_snippets: req.code_snippets,
+            dependencies: req.dependencies,
+            requirements: req.requirements,
+            language: req.language,
+            mode,
+            resolve_downstream: req.resolve_downstream.unwrap_or(false),
+            root: req
+                .root
+                .take()
+                .map(|r| PathBuf::from(normalize_path_input(&r))),
+        })
+        .map_err(|e| McpError::InvalidParams(e.to_string()))?;
 
         let mut contents = Vec::new();
-        if mode == "text" || mode == "both" {
-            contents.push(ToolContent::text(summary));
+        if mode == SuggestFixMode::Text || mode == SuggestFixMode::Both {
+            contents.push(ToolContent::text(out.summary));
         }
-        if mode == "json" || mode == "both" {
-            let payload = json!({
-                "prompt": prompt,
-                "vulnerabilities": req.vulnerabilities,
-                "code_snippets": snippets,
-                "dependencies": dependencies,
-                "requirements": req.requirements,
-                "language": lang,
-            });
-            let json_text =
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+        if mode == SuggestFixMode::Json || mode == SuggestFixMode::Both {
+            let json_text = serde_json::to_string_pretty(&out.payload_json)
+                .unwrap_or_else(|_| out.payload_json.to_string());
             contents.push(ToolContent::text(json_text));
         }
 
         Ok(CallToolResult::success(contents))
-    }
-}
-
-fn read_snippet(path_str: &str, line: u32) -> Option<String> {
-    let path = Path::new(path_str);
-    if !path.exists() {
-        tracing::warn!("read_snippet: file not found: {:?}", path);
-        return None;
-    }
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!("read_snippet: error reading file {:?}: {}", path, e);
-            return None;
-        }
-    };
-    let lines: Vec<&str> = content.lines().collect();
-    let total_lines = lines.len();
-    if total_lines == 0 {
-        tracing::warn!("read_snippet: empty file: {:?}", path);
-        return None;
-    }
-
-    // line is 1-based
-    let target_idx = (line as usize).saturating_sub(1);
-    let start = target_idx.saturating_sub(20);
-    let end = (target_idx + 20).min(total_lines);
-
-    if start >= end {
-        tracing::warn!(
-            "read_snippet: range error {:?} line={} start={} end={}",
-            path,
-            line,
-            start,
-            end
-        );
-        return None;
-    }
-
-    let snippet_lines = &lines[start..end];
-    let snippet = snippet_lines.join("\n");
-    Some(format!("// ... lines {}-{} ...\n{}", start + 1, end, snippet))
-}
-
-fn get_imports(path_str: &str) -> Option<Vec<String>> {
-    let path = Path::new(path_str);
-    if !path.exists() {
-        return None;
-    }
-    let content = fs::read_to_string(path).ok()?;
-    let current_dir = std::env::current_dir()
-        .ok()
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-
-    // Determine which parser to use
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let ast_parser = AstParser::new();
-
-    let parser: Box<dyn LanguageParser> = if ast_parser.extensions().contains(&ext) {
-        Box::new(ast_parser)
-    } else {
-        let regex_parser = BasicRegexParser::new();
-        if regex_parser.extensions().contains(&ext) {
-            Box::new(regex_parser)
-        } else {
-            return None;
-        }
-    };
-
-    if let Ok(rel) = path.strip_prefix(&current_dir) {
-        let known = HashSet::new();
-        return Some(parser.parse_imports(&current_dir, rel, &content, &known));
-    }
-
-    // Fallback: use parent dir as root
-    if let Some(parent) = path.parent()
-        && let Some(filename) = path.file_name()
-    {
-        let known = HashSet::new();
-        return Some(parser.parse_imports(parent, Path::new(filename), &content, &known));
-    }
-
-    None
-}
-
-fn find_project_root() -> Option<PathBuf> {
-    let mut current = std::env::current_dir().ok()?;
-    loop {
-        if current.join(".git").exists() {
-            return Some(current);
-        }
-        if !current.pop() {
-            break;
-        }
-    }
-    std::env::current_dir().ok()
-}
-
-fn sanitize_snippets(snippets: Option<HashMap<String, String>>) -> Option<HashMap<String, String>> {
-    snippets.map(|mut m| {
-        for v in m.values_mut() {
-            if v.len() > MAX_SNIPPET_LEN {
-                v.truncate(MAX_SNIPPET_LEN);
-            }
-        }
-        m
-    })
-}
-
-fn render_summary(vulns: &[Vulnerability], lang: Option<&str>) -> String {
-    let mut crit = 0;
-    let mut high = 0;
-    let mut med = 0;
-    let mut low = 0;
-    for v in vulns {
-        match v.severity {
-            gitai_scanner::Severity::Critical => crit += 1,
-            gitai_scanner::Severity::High => high += 1,
-            gitai_scanner::Severity::Medium => med += 1,
-            gitai_scanner::Severity::Low => low += 1,
-        }
-    }
-    let mut lines = Vec::new();
-    lines.push("修复建议生成（suggest_fix）".to_string());
-    if let Some(lang) = lang {
-        lines.push(format!("语言/框架: {lang}"));
-    }
-    lines.push(format!(
-        "发现: {}（Critical {crit} / High {high} / Medium {med} / Low {low}）",
-        vulns.len()
-    ));
-    lines.push("待生成：LLM 提示与上下文 JSON。".to_string());
-    lines.join("\n")
-}
-
-fn render_prompt(
-    vulns: &[Vulnerability],
-    snippets: &Option<HashMap<String, String>>,
-    deps: &Option<HashMap<String, DepContext>>,
-    reqs: &Option<RequirementContext>,
-    lang: Option<&str>,
-) -> String {
-    let config = PromptsConfig::load();
-    let cfg = &config.suggest_fix;
-
-    let mut prompt = String::new();
-    prompt.push_str(&cfg.role);
-    prompt.push('\n');
-    prompt.push_str(&cfg.instructions);
-    prompt.push_str("\n\n");
-
-    if let Some(lang) = lang {
-        prompt.push_str(&format!("Language/framework hint: {lang}\n\n"));
-    }
-
-    if let Some(req) = reqs {
-        prompt.push_str("Requirement context:\n");
-        prompt.push_str(&format!("- repo: {repo}\n", repo = req.repo));
-        prompt.push_str(&format!("- issue: #{n} {t}\n", n = req.number, t = req.title));
-        prompt.push_str(&format!("- url: {u}\n", u = req.url));
-        if !req.acceptance_criteria.is_empty() {
-            prompt.push_str("- acceptance criteria:\n");
-            for item in &req.acceptance_criteria {
-                prompt.push_str(&format!("  - {item}\n"));
-            }
-        } else {
-            prompt.push_str("- acceptance criteria: (missing)\n");
-        }
-        prompt.push('\n');
-    }
-
-    prompt.push_str("Findings:\n");
-    for v in vulns {
-        prompt.push_str(&format!(
-            "- [{}] {} @ {}:{} :: {}\n",
-            format_sev(&v.severity),
-            v.id,
-            v.location.file,
-            v.location.line,
-            v.title
-        ));
-        if !v.description.is_empty() {
-            prompt.push_str(&format!("  desc: {}\n", v.description));
-        }
-        if !v.remediation.is_empty() {
-            prompt.push_str(&format!("  hint: {}\n", v.remediation));
-        }
-    }
-
-    if let Some(snips) = snippets {
-        prompt.push_str("\nCode snippets (truncated):\n");
-        for (file, snippet) in snips {
-            prompt.push_str(&format!("--- {file} ---\n"));
-            prompt.push_str(snippet);
-            prompt.push('\n');
-        }
-    }
-
-    if let Some(dep_map) = deps {
-        prompt.push_str("\nDependency context:\n");
-        for (file, dep) in dep_map {
-            prompt.push_str(&format!("* {file}\n"));
-            if let Some(up) = &dep.upstream
-                && !up.is_empty()
-            {
-                prompt.push_str(&format!("  upstream: {}\n", up.join(", ")));
-            }
-            if let Some(down) = &dep.downstream
-                && !down.is_empty()
-            {
-                prompt.push_str(&format!("  downstream: {}\n", down.join(", ")));
-            }
-        }
-    }
-
-    prompt.push('\n');
-    prompt.push_str(&cfg.output_format);
-    prompt
-}
-
-fn format_sev(sev: &gitai_scanner::Severity) -> &'static str {
-    match sev {
-        gitai_scanner::Severity::Critical => "Critical",
-        gitai_scanner::Severity::High => "High",
-        gitai_scanner::Severity::Medium => "Medium",
-        gitai_scanner::Severity::Low => "Low",
     }
 }

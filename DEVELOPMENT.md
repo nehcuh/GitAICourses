@@ -313,7 +313,7 @@ export RUST_LOG=debug
 cargo test
 
 # 运行 Web 服务器
-cargo run -p gitai-cli -- web
+cargo run -p gitai -- web
 ```
 
 ### 使用 dbg! 宏

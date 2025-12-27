@@ -75,9 +75,9 @@ jobs:
       
       - name: Install GitAI CLI
         run: |
-          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-cli-linux-amd64 -o gitai-cli
-          chmod +x gitai-cli
-          sudo mv gitai-cli /usr/local/bin/gitai
+          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-linux-amd64 -o gitai
+          chmod +x gitai
+          sudo mv gitai /usr/local/bin/gitai
       
       - name: Run GitAI Guard
         env:
@@ -134,9 +134,9 @@ jobs:
       
       - name: Install GitAI CLI
         run: |
-          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-cli-linux-amd64 -o gitai-cli
-          chmod +x gitai-cli
-          sudo mv gitai-cli /usr/local/bin/gitai
+          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-linux-amd64 -o gitai
+          chmod +x gitai
+          sudo mv gitai /usr/local/bin/gitai
       
       - name: Scan code with GitAI
         env:
@@ -191,9 +191,9 @@ jobs:
       
       - name: Install GitAI CLI
         run: |
-          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-cli-linux-amd64 -o gitai-cli
-          chmod +x gitai-cli
-          sudo mv gitai-cli /usr/local/bin/gitai
+          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-linux-amd64 -o gitai
+          chmod +x gitai
+          sudo mv gitai /usr/local/bin/gitai
       
       - name: Analyze architecture with GitAI
         run: |
@@ -246,9 +246,9 @@ jobs:
       
       - name: Install GitAI CLI
         run: |
-          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-cli-linux-amd64 -o gitai-cli
-          chmod +x gitai-cli
-          sudo mv gitai-cli /usr/local/bin/gitai
+          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-linux-amd64 -o gitai
+          chmod +x gitai
+          sudo mv gitai /usr/local/bin/gitai
       
       - name: Run GitAI Check
         env:
@@ -316,9 +316,9 @@ jobs:
       
       - name: Install GitAI CLI
         run: |
-          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-cli-linux-amd64 -o gitai-cli
-          chmod +x gitai-cli
-          sudo mv gitai-cli /usr/local/bin/gitai
+          curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-linux-amd64 -o gitai
+          chmod +x gitai
+          sudo mv gitai /usr/local/bin/gitai
       
       - name: Run scheduled scan
         env:
@@ -396,14 +396,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/gitai
-          key: ${{ runner.os }}-gitai-cli
+          key: ${{ runner.os }}-gitai
           
       - name: Install GitAI CLI
         run: |
           if [ ! -f ~/.cache/gitai/gitai ]; then
-            curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-cli-linux-amd64 -o gitai-cli
-            chmod +x gitai-cli
-            sudo mv gitai-cli /usr/local/bin/gitai
+            curl -sSL https://github.com/your-org/gitai/releases/latest/download/gitai-linux-amd64 -o gitai
+            chmod +x gitai
+            sudo mv gitai /usr/local/bin/gitai
           fi
 ```
 

@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- Workspace root (`Cargo.toml`) aggregates crates: `gitai-core` (domain models/algorithms), `gitai-mcp` (MCP protocol + tools), `gitai-scanner` (security engine), `gitai-web` (Axum server), `gitai-cli` (CLI entry), `gitai-devtools` (mock DevOps).
+- Workspace root (`Cargo.toml`) aggregates crates: `gitai-core` (domain models/algorithms), `gitai-mcp` (MCP protocol + tools), `gitai-scanner` (security engine), `gitai-web` (Axum server), `gitai` (CLI entry), `gitai-devtools` (mock DevOps).
 - Shared settings live at the root (`rustfmt.toml`, `deny.toml`); docs in `docs/`; each crate keeps integration tests under `tests/`.
 - Build artifacts land in `target/`; keep it untracked.
 
@@ -16,7 +16,7 @@
 ## Coding Style & Naming Conventions
 - Rust 2024 Edition; formatting locked by `rustfmt.toml` (100-char max, grouped imports, block indent).
 - Modules/files stay `snake_case`; types `UpperCamelCase`; functions/vars `snake_case`; constants `SCREAMING_SNAKE`.
-- Keep pure logic in `gitai-core`; handle I/O and side effects in `gitai-cli`/`gitai-web` entry points.
+- Keep pure logic in `gitai-core`; handle I/O and side effects in `gitai`/`gitai-web` entry points.
 - Prefer `Result` + `thiserror`; log structured fields with `tracing` instead of string concatenation.
 - Mirror module paths with tests (e.g., `src/scanner/mod.rs` → `tests/scanner_*.rs` or inline `mod tests`).
 

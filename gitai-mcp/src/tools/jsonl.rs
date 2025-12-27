@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::{
     error::{McpError, Result},
+    path_input::normalize_path_input,
     tool::{CallToolResult, InputSchema, Tool, ToolContent, ToolInfo},
 };
 
@@ -85,7 +86,7 @@ impl Tool for JsonlValidateTool {
             }
         }
 
-        let path = req.path.clone();
+        let path = normalize_path_input(&req.path);
 
         let (summary, payload) = tokio::task::spawn_blocking(move || {
             if !Path::new(&path).exists() {
@@ -203,20 +204,20 @@ fn format_jsonl_summary(payload: &Value) -> String {
         }
     }
 
-    if let Some(errs) = payload.get("errors").and_then(Value::as_array) {
-        if !errs.is_empty() {
-            lines.push(String::new());
-            lines.push("错误详情（最多显示 5 条）：".to_string());
-            for e in errs.iter().take(5) {
-                let line = e.get("line").and_then(Value::as_u64).unwrap_or(0);
-                let msg = e.get("error").and_then(Value::as_str).unwrap_or("");
-                if line > 0 && !msg.is_empty() {
-                    lines.push(format!("- Line {line}: {msg}"));
-                }
+    if let Some(errs) = payload.get("errors").and_then(Value::as_array)
+        && !errs.is_empty()
+    {
+        lines.push(String::new());
+        lines.push("错误详情（最多显示 5 条）：".to_string());
+        for e in errs.iter().take(5) {
+            let line = e.get("line").and_then(Value::as_u64).unwrap_or(0);
+            let msg = e.get("error").and_then(Value::as_str).unwrap_or("");
+            if line > 0 && !msg.is_empty() {
+                lines.push(format!("- Line {line}: {msg}"));
             }
-            if errs.len() > 5 {
-                lines.push(format!("… 省略 {} 条错误。", errs.len() - 5));
-            }
+        }
+        if errs.len() > 5 {
+            lines.push(format!("… 省略 {} 条错误。", errs.len() - 5));
         }
     }
 

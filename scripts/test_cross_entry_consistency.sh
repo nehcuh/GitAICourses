@@ -25,10 +25,14 @@ NC='\033[0m' # No Color
 
 # 配置
 ROOT="${ROOT:-$(pwd)}"
-MCP_BIN="${MCP_BIN:-$ROOT/target/debug/gitai-cli}"
+CLI_BIN="${GITAI_CLI_BIN:-${CLI_BIN:-$ROOT/target/debug/gitai}}"
+MCP_BIN="${GITAI_MCP_BIN:-${MCP_BIN:-$ROOT/target/debug/gitai-mcp}}"
+WEB_BIN="${GITAI_WEB_BIN:-${WEB_BIN:-$ROOT/target/debug/gitai-web}}"
 WEB_ADDR="${WEB_ADDR:-127.0.0.1:8080}"
 TEST_CODE='let password = "123"; let api_key = "secret"; // TODO fix this'
 TEST_PATH="test.rs"
+WEB_HOST="${WEB_ADDR%:*}"
+WEB_PORT="${WEB_ADDR##*:}"
 
 # 临时目录
 TMPDIR=$(mktemp -d)
@@ -46,14 +50,14 @@ log_info() {
 
 log_success() {
     echo -e "${GREEN}[PASS]${NC} $1"
-    ((PASSED_TESTS++))
-    ((TOTAL_TESTS++))
+    ((++PASSED_TESTS))
+    ((++TOTAL_TESTS))
 }
 
 log_fail() {
     echo -e "${RED}[FAIL]${NC} $1"
-    ((FAILED_TESTS++))
-    ((TOTAL_TESTS++))
+    ((++FAILED_TESTS))
+    ((++TOTAL_TESTS))
 }
 
 log_warn() {
@@ -91,15 +95,23 @@ build_gitai() {
         exit 1
     }
 
+    if [ ! -f "$CLI_BIN" ]; then
+        log_fail "gitai 未找到：$CLI_BIN"
+        exit 1
+    fi
     if [ ! -f "$MCP_BIN" ]; then
-        log_fail "gitai-cli 未找到：$MCP_BIN"
+        log_fail "gitai-mcp 未找到：$MCP_BIN"
+        exit 1
+    fi
+    if [ ! -f "$WEB_BIN" ]; then
+        log_fail "gitai-web 未找到：$WEB_BIN"
         exit 1
     fi
 
     log_success "GitAI 构建完成"
 
     log_info "初始化环境..."
-    "$MCP_BIN" setup || {
+    "$CLI_BIN" setup || {
          log_warn "Setup 失败，后续扫描可能回退到 Mock"
     }
 }
@@ -109,26 +121,26 @@ start_web_server() {
     log_info "启动 Web 服务器..."
 
     # 检查端口是否被占用
-    if nc -z "$WEB_ADDR" 2>/dev/null; then
+    if nc -z "$WEB_HOST" "$WEB_PORT" 2>/dev/null; then
         log_warn "端口 $WEB_ADDR 已被占用，跳过启动"
         WEB_SERVER_PID=""
         return
     fi
 
     # 启动 Web 服务器到后台
-    "$MCP_BIN" web --addr "$WEB_ADDR" > "$TMPDIR/web.log" 2>&1 &
+    "$WEB_BIN" --addr "$WEB_ADDR" > "$TMPDIR/web.log" 2>&1 &
     WEB_SERVER_PID=$!
 
     # 等待服务器启动
     local max_wait=10
     local waited=0
     while [ $waited -lt $max_wait ]; do
-        if nc -z "$WEB_ADDR" 2>/dev/null; then
+        if nc -z "$WEB_HOST" "$WEB_PORT" 2>/dev/null; then
             log_success "Web 服务器已启动 (PID: $WEB_SERVER_PID)"
             return
         fi
         sleep 1
-        ((waited++))
+        ((++waited))
     done
 
     log_fail "Web 服务器启动超时"
@@ -150,10 +162,13 @@ stop_web_server() {
 test_web_scan() {
     log_info "测试 1: Web API 扫描"
 
+    local payload
+    payload=$(jq -n --arg code "$TEST_CODE" --arg path "$TEST_PATH" '{code: $code, path: $path}')
+
     local response
     response=$(curl -s -X POST "http://$WEB_ADDR/scan/submit" \
         -H "Content-Type: application/json" \
-        -d "{\"code\": \"$TEST_CODE\", \"path\": \"$TEST_PATH\"}")
+        -d "$payload")
 
     if ! echo "$response" | jq -e '.version' > /dev/null 2>&1; then
         log_fail "Web API 未返回有效的 ScanEnvelopeV1"
@@ -174,41 +189,53 @@ test_web_scan() {
 test_mcp_scan() {
     log_info "测试 2: MCP scan_opengrep"
 
-    # 创建 MCP 请求
-    cat > "$TMPDIR/mcp_request.json" <<EOF
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "scan_opengrep",
-    "arguments": {
-      "code": "$TEST_CODE",
-      "path": "$TEST_PATH"
-    }
-  }
-}
-EOF
+    local init_line
+    init_line=$(jq -c -n '{
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+            protocolVersion: "2024-11-05",
+            clientInfo: { name: "consistency-test", version: "0.0.0" }
+        }
+    }')
 
-    # 使用 MCP once 模式
+    local call_line
+    call_line=$(jq -c -n \
+        --arg code "$TEST_CODE" \
+        --arg path "$TEST_PATH" \
+        '{
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+                name: "scan_opengrep",
+                arguments: { code: $code, path: $path }
+            }
+        }')
+
     local response
-    response=$(echo "$(<$TMPDIR/mcp_request.json)" | "$MCP_BIN" mcp --once 2>/dev/null || echo '{"result": {"content": []}}')
+    response=$(printf '%s\n%s\n' "$init_line" "$call_line" | "$MCP_BIN" 2>/dev/null || true)
 
-    # 提取 JSON 部分
     local json_part
-    json_part=$(echo "$response" | jq -r '.result.content[] | select(.type == "text") | .text' | tail -1)
+    json_part=$(
+        printf '%s\n' "$response" \
+            | jq -c 'select(.id == 2)' \
+            | tail -1 \
+            | jq -r '.result.content[1].text // empty'
+    )
 
-    if ! echo "$json_part" | jq -e '.version' > /dev/null 2>&1; then
+    if [ -z "$json_part" ] || ! printf '%s\n' "$json_part" | jq -e '.version' > /dev/null 2>&1; then
         log_fail "MCP 未返回有效的 ScanEnvelopeV1"
         echo "Response: $response"
         return 1
     fi
 
     # 保存结果
-    echo "$json_part" > "$TMPDIR/mcp_result.json"
+    printf '%s\n' "$json_part" > "$TMPDIR/mcp_result.json"
 
-    local finding_count=$(echo "$json_part" | jq '.findings | length')
-    local engine=$(echo "$json_part" | jq -r '.engine')
+    local finding_count=$(printf '%s\n' "$json_part" | jq '.findings | length')
+    local engine=$(printf '%s\n' "$json_part" | jq -r '.engine')
 
     log_success "MCP 扫描成功：engine=$engine, findings=$finding_count"
 }
@@ -223,9 +250,12 @@ test_cli_scan() {
 
     # 运行 guard
     local response
-    response=$("$MCP_BIN" guard --root "$TMPDIR" --format json 2>/dev/null || echo '{}')
+    response=$(
+        "$CLI_BIN" guard --root "$TMPDIR" --format json --fail-on none --no-git-auto --changed "test.rs" \
+            2>/dev/null || echo '{}'
+    )
 
-    if ! echo "$response" | jq -e '.scan' > /dev/null 2>&1; then
+    if ! printf '%s\n' "$response" | jq -e '.scan' > /dev/null 2>&1; then
         log_fail "CLI guard 未返回有效的报告"
         echo "Response: $response"
         return 1
@@ -233,7 +263,7 @@ test_cli_scan() {
 
     # 将 ScanReport 转换为 ScanEnvelopeV1 格式以便对比
     local envelope
-    envelope=$(echo "$response" | jq '{
+    envelope=$(printf '%s\n' "$response" | jq '{
         version: "scan_envelope_v1",
         engine: .scan.engine,
         used_fallback: .scan.used_fallback,
@@ -245,10 +275,10 @@ test_cli_scan() {
         findings: .scan.findings
     }')
 
-    echo "$envelope" > "$TMPDIR/cli_result.json"
+    printf '%s\n' "$envelope" > "$TMPDIR/cli_result.json"
 
-    local finding_count=$(echo "$envelope" | jq '.findings | length')
-    local engine=$(echo "$envelope" | jq -r '.engine')
+    local finding_count=$(printf '%s\n' "$envelope" | jq '.findings | length')
+    local engine=$(printf '%s\n' "$envelope" | jq -r '.engine')
 
     log_success "CLI guard 扫描成功：engine=$engine, findings=$finding_count"
 }

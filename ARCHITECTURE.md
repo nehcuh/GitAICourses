@@ -1,6 +1,8 @@
 # GitAI 技术架构
 
 > **目标**：详细说明 GitAI 的系统架构、模块划分和技术选型
+>
+> 深入版（基于代码阅读、含 Mermaid 架构图/业务流图/核心节点）：见 `docs/ARCHITECTURE_DEEP_DIVE.md`
 
 ---
 
@@ -22,9 +24,10 @@ GitAI 采用**模块化架构**，将系统分为多个独立的 crate，每个 
 gitai/
 ├── gitai-core/       # 核心数据结构和业务逻辑
 ├── gitai-scanner/   # 扫描引擎和规则管理
+├── gitai-services/  # 共享业务编排层（供 CLI/Web/MCP 复用）
 ├── gitai-mcp/        # MCP 协议服务器
 ├── gitai-web/        # Web UI 和 HTTP API
-├── gitai-cli/        # 命令行工具
+├── gitai/            # 命令行工具
 ├── gitai-github/     # GitHub 集成（可选）
 └── gitai-devtools/   # 开发工具和测试辅助
 ```
@@ -67,6 +70,23 @@ gitai/
 - `opengrep` (Binary): Semgrep 兼容的扫描器
 - `regex`: 正则表达式
 
+> 说明：Remote SAST client/DTO 属于扫描引擎能力，已在 `gitai-scanner::remote_sast` 内部实现；`gitai-devtools` 仅提供 mock server（演示/测试）。
+
+---
+
+### 🧱 gitai-services
+
+**职责**：承载可复用的业务编排/辅助逻辑，避免入口层（CLI/Web/MCP）互相依赖
+
+**主要功能**：
+- `architecture_summary`：自动发现依赖图/符号图并输出影响摘要（供 Guard/MCP/Web 复用）
+- `suggest_fix`：提示词组装 +（可选）上下文自动补全（snippet/imports/downstream）
+- `snippets`：统一 snippet 构造与安全读取
+
+**依赖**：
+- `gitai-core`: 核心契约与图算法
+- `gitai-scanner`: 扫描 pipeline（必要时用于上下文/依赖发现）
+
 ---
 
 ### 🤖 gitai-mcp
@@ -82,6 +102,7 @@ gitai/
 **依赖**：
 - `gitai-core`: 核心数据结构
 - `gitai-scanner`: 扫描引擎
+- `gitai-services`: 共享业务编排（tools 作为 thin adapter）
 - `jsonrpsee`: JSON-RPC 通信
 
 ---
@@ -100,13 +121,14 @@ gitai/
 **依赖**：
 - `gitai-core`: 核心数据结构
 - `gitai-scanner`: 扫描引擎
+- `gitai-services`: 共享业务编排（如 `/scan/suggest_fix`）
 - `axum`: Web 框架
 - `tokio`: 异步运行时
 - `tower`: 中间件
 
 ---
 
-### 🛠️ gitai-cli
+### 🛠️ gitai
 
 **职责**：提供命令行工具
 
@@ -210,7 +232,7 @@ ImpactResult (影响分析)
 本地开发机
 ├── gitai-web (localhost:8081)
 ├── gitai-mcp (stdio 通信)
-└── gitai-cli (本地命令)
+└── gitai (本地命令)
 ```
 
 ### 生产环境
@@ -220,7 +242,7 @@ ImpactResult (影响分析)
 ├── Docker 容器
 │   ├── gitai-web (Nginx + Cargo)
 │   ├── gitai-mcp (stdio 通信)
-│   └── gitai-cli (Webhook 调用)
+│   └── gitai (Webhook 调用)
 └── 数据存储 (文件系统 / 数据库)
 ```
 

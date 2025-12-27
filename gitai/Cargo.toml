@@ -1,5 +1,5 @@
 [package]
-name = "gitai-cli"
+name = "gitai"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -12,9 +12,9 @@ rust-version.workspace = true
 gitai-core = { path = "../gitai-core" }
 gitai-devtools = { path = "../gitai-devtools" }
 gitai-github = { path = "../gitai-github" }
-gitai-mcp = { path = "../gitai-mcp" }
+gitai-io = { path = "../gitai-io" }
 gitai-scanner = { path = "../gitai-scanner" }
-gitai-web = { path = "../gitai-web" }
+gitai-services = { path = "../gitai-services" }
 
 # 异步运行时
 tokio.workspace = true
