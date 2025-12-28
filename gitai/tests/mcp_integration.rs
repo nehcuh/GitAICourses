@@ -2,6 +2,7 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// 通过 stdio 驱动 CLI mcp，验证 initialize -> tools/list -> tools/call echo 流程。
 #[test]
@@ -11,10 +12,7 @@ fn mcp_stdio_roundtrip() {
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
     cmd.env("GITAI_ROOT", repo_root());
 
-    assert!(
-        sibling_bin(assert_cmd::cargo::cargo_bin!("gitai"), "gitai-mcp").exists(),
-        "missing gitai-mcp binary next to gitai (expected multi-binary workspace build)"
-    );
+    ensure_sibling_bin("gitai-mcp");
 
     let mut child = cmd.spawn().expect("failed to spawn mcp");
     let mut stdin = child.stdin.take().expect("stdin available");
@@ -122,6 +120,27 @@ fn repo_root() -> String {
         .unwrap_or(crate_dir.as_path())
         .to_string_lossy()
         .to_string()
+}
+
+fn ensure_sibling_bin(name: &str) {
+    static BUILD_ONCE: OnceLock<()> = OnceLock::new();
+    BUILD_ONCE.get_or_init(|| {
+        let gitai_bin = assert_cmd::cargo::cargo_bin!("gitai");
+        if sibling_bin(gitai_bin, name).exists() {
+            return;
+        }
+
+        let status = Command::new("cargo")
+            .args(["build", "-p", name, "--offline", "--locked"])
+            .current_dir(repo_root())
+            .status()
+            .expect("failed to run cargo build");
+        assert!(status.success(), "cargo build -p {name} failed");
+        assert!(
+            sibling_bin(gitai_bin, name).exists(),
+            "missing {name} binary next to gitai after build"
+        );
+    });
 }
 
 fn sibling_bin(gitai_bin: &Path, name: &str) -> PathBuf {

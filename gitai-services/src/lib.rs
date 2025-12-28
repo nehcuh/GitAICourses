@@ -1,4 +1,5 @@
 pub mod architecture;
+pub mod guard;
 pub mod scan;
 pub mod snippets;
 pub mod suggest_fix;

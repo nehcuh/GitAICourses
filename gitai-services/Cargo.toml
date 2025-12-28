@@ -9,9 +9,12 @@ rust-version.workspace = true
 
 [dependencies]
 gitai-core = { path = "../gitai-core" }
+gitai-devtools = { path = "../gitai-devtools" }
+gitai-github = { path = "../gitai-github" }
 gitai-io = { path = "../gitai-io" }
 gitai-scanner = { path = "../gitai-scanner" }
 
+async-trait = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
