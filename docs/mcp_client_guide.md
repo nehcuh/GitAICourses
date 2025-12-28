@@ -6,7 +6,7 @@
 
 - 构建：`cargo build --offline --bins`（生成 `gitai`、`gitai-mcp` 等二进制）
 - 启动（stdio）：`./target/debug/gitai mcp --include-git-changes=true`（或直接 `gitai-mcp --stdio`）
-- 工作目录：指向你的代码仓库根目录
+- 工作目录：建议 MCP 客户端以“仓库根目录”作为进程工作目录启动 server；若客户端不支持设置工作目录，请设置 `GITAI_ROOT=/your/repo` 供相对路径解析
 - 必备 env（按需）：
   - `OPENGREP_BIN`（如 `~/.cargo/bin/opengrep`）
   - `SEMGREP_RULES_PATH`（本地规则目录，如 `~/.cache/semgrep-rules`）
@@ -22,7 +22,7 @@
       "command": "/path/to/gitai",
       "args": ["mcp", "--include-git-changes"],
       "env": {
-        "cwd": "/your/repo",
+        "GITAI_ROOT": "/your/repo",
         "OPENGREP_BIN": "/Users/you/.cargo/bin/opengrep",
         "SEMGREP_RULES_PATH": "/Users/you/.cache/semgrep-rules"
       }
@@ -60,10 +60,10 @@
 | 症状 | 可能原因 | 解决 |
 | --- | --- | --- |
 | 协议版本告警 | 客户端默认协议与服务端不同 | 在 args 中显式 `--protocol-version=2024-11-05` |
-| 401 Unauthorized | 未设置 token 或工作目录不对 | 确认 `cwd` 指向仓库；如启用 webhook/token，客户端需附带 auth（或在网关加 Cookie） |
+| 401 Unauthorized | 未设置 token 或工作目录不对 | 确认工作目录为仓库根；或设置 `GITAI_ROOT`；如启用 webhook/token，客户端需附带 auth（或在网关加 Cookie） |
 | `OPENGREP_BIN` 找不到 | 未安装 opengrep | `cargo install opengrep`，并设置 env |
 | 没有扫描结果 | 规则路径为空或文件不在 workspace | 设置 `SEMGREP_RULES_PATH`；确认 `include-git-changes` 为 true 或传入文件列表 |
-| 路径解析错误 | 客户端传相对路径但 cwd 错 | 将 cwd 设为仓库根，或传绝对路径 |
+| 路径解析错误 | 客户端传相对路径但工作目录/根目录不对 | 将工作目录设为仓库根，或设置 `GITAI_ROOT`，或直接传绝对路径 |
 
 ## 6. 参考与扩展
 

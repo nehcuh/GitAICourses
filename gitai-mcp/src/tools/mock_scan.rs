@@ -245,9 +245,14 @@ fn prepare_inputs(
     };
 
     let path_str = normalize_path_input(&path_str);
-    let path_buf = std::path::PathBuf::from(&path_str);
+    let (path_buf, resolved_root) = resolve_scan_fs_path(&path_str);
     if !path_buf.exists() {
-        return Err(McpError::InvalidParams(format!("path does not exist: {path_str}")));
+        let resolved = if resolved_root.is_some() && !path_buf.is_absolute() {
+            String::new()
+        } else {
+            format!(" (resolved to {})", path_buf.display())
+        };
+        return Err(McpError::InvalidParams(format!("path does not exist: {path_str}{resolved}")));
     }
 
     // 单个文件
@@ -308,7 +313,13 @@ fn prepare_inputs(
                 continue;
             }
 
-            let rel = path.to_string_lossy().replace('\\', "/");
+            let rel = match resolved_root
+                .as_ref()
+                .and_then(|r| path.strip_prefix(r).ok())
+            {
+                Some(p) => p.to_string_lossy().replace('\\', "/"),
+                None => path.to_string_lossy().replace('\\', "/"),
+            };
             inputs.push((rel, content));
             count += 1;
         }
@@ -321,12 +332,41 @@ fn prepare_inputs(
     Ok(ScanInputs::Files(inputs))
 }
 
-fn infer_ignore_root() -> Option<PathBuf> {
+fn resolve_scan_fs_path(path_str: &str) -> (PathBuf, Option<PathBuf>) {
+    let path = PathBuf::from(path_str);
+    if path.is_absolute() {
+        return (path, None);
+    }
+
+    if let Some(root) = scan_root_env_path() {
+        return (root.join(&path), Some(root));
+    }
+
+    (path, None)
+}
+
+fn scan_root_env_path() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("GITAI_ROOT") {
-        let v = v.trim().to_string();
+        let v = v.trim();
         if !v.is_empty() {
             return Some(PathBuf::from(v));
         }
+    }
+
+    // Compatibility: some MCP client examples set `cwd` in env (not process cwd).
+    if let Ok(v) = std::env::var("cwd") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+
+    None
+}
+
+fn infer_ignore_root() -> Option<PathBuf> {
+    if let Some(root) = scan_root_env_path() {
+        return Some(root);
     }
     std::env::current_dir().ok()
 }

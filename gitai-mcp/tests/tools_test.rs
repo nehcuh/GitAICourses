@@ -367,6 +367,59 @@ async fn test_scan_code_fallback_to_mock() {
 }
 
 #[tokio::test]
+async fn test_scan_code_reads_repo_relative_path_when_gitai_root_is_set() {
+    let _guard = lock_env().await;
+    // Force fallback regardless of developer machine state.
+    unsafe {
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
+    }
+
+    let prev_root = std::env::var("GITAI_ROOT").ok();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("__gitai_test__")).unwrap();
+    std::fs::write(root.join("__gitai_test__/demo.rs"), r#"let password = "123"; // TODO"#)
+        .unwrap();
+
+    unsafe {
+        std::env::set_var("GITAI_ROOT", root.to_string_lossy().to_string());
+    }
+
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ScanCodeTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_code",
+        "arguments": { "code": "", "path": "__gitai_test__/demo.rs", "scan_file": true }
+    });
+    let request = Request::new(81, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+
+    unsafe {
+        match prev_root {
+            Some(v) => std::env::set_var("GITAI_ROOT", v),
+            None => std::env::remove_var("GITAI_ROOT"),
+        }
+    }
+
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    let envelope: serde_json::Value = serde_json::from_str(text_at(&call_result, 1)).unwrap();
+    let arr = envelope.get("findings").and_then(|v| v.as_array()).unwrap();
+    assert!(!arr.is_empty());
+}
+
+#[tokio::test]
 async fn test_scan_opengrep_webhook_error_is_surfaced_in_summary() {
     let _guard = lock_env().await;
     unsafe {
