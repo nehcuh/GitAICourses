@@ -48,6 +48,6 @@ pub use tool::{
 pub use tools::{
     ArchitectureGraphTool, ArchitectureTool, EchoTool, FetchDevOpsStoryTool,
     GitHubIssueContextTool, IdeGuardTool, JsonlValidateTool, MockScanTool, PatchValidateTool,
-    SuggestFixTool,
+    ScanCodeTool, SuggestFixTool,
 };
 pub use transport::StdioTransport;

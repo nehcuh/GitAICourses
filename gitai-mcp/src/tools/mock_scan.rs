@@ -23,6 +23,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024; // 1MB per file
 const ALLOWED_EXTS: &[&str] = &["rs", "ts", "tsx", "js", "jsx", "py", "java", "go"];
 
 pub struct MockScanTool;
+pub struct ScanCodeTool;
 
 #[derive(Deserialize)]
 struct ScanRequest {
@@ -43,98 +44,128 @@ impl Default for MockScanTool {
     }
 }
 
+impl ScanCodeTool {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for ScanCodeTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn scan_input_schema() -> InputSchema {
+    let mut properties = std::collections::HashMap::new();
+    properties.insert(
+        "code".to_string(),
+        json!({
+            "type": "string",
+            "description": "Source code snippet to scan (required unless scan_file=true)"
+        }),
+    );
+    properties.insert(
+        "path".to_string(),
+        json!({
+            "type": "string",
+            "description": "Optional file path for reporting; when scan_file=true and code is empty, read from this file/dir."
+        }),
+    );
+    properties.insert(
+        "scan_file".to_string(),
+        json!({
+            "type": "boolean",
+            "description": "If true and code is empty, read from path (file or directory). When code is non-empty, scans code only.",
+            "default": false
+        }),
+    );
+
+    InputSchema::new("object").with_properties(properties)
+}
+
+async fn call_unified_scan(arguments: Option<Value>) -> Result<CallToolResult> {
+    let args = arguments.unwrap_or_else(|| json!({}));
+    let req: ScanRequest =
+        serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+
+    let scan_file = req.scan_file.unwrap_or(false);
+    let code = req.code.unwrap_or_default();
+
+    // 准备输入
+    let inputs = prepare_inputs(code, req.path, scan_file)?;
+
+    // 推断 .gitaiignore root
+    let ignore_root = infer_ignore_root();
+
+    // 执行统一扫描（通过 services 统一封装）
+    let envelope = scan_inputs(inputs, ignore_root)
+        .await
+        .map_err(|e| McpError::InternalError(e.to_string()))?;
+
+    // Webhook 推送（如果配置）
+    // Note: put the status near the top of summary (many MCP clients truncate long output).
+    let webhook_note = match std::env::var("SCAN_WEBHOOK_URL") {
+        Ok(url) if !url.trim().is_empty() => {
+            let token = std::env::var("SCAN_INGEST_TOKEN").ok();
+            post_scan_webhook(url, token, &envelope).await
+        }
+        Ok(_) => "Webhook: disabled (empty SCAN_WEBHOOK_URL)".to_string(),
+        Err(_) => {
+            "Webhook: disabled (set SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest)".to_string()
+        }
+    };
+
+    // 格式化输出
+    let files: Vec<String> = envelope
+        .findings
+        .iter()
+        .map(|f| f.location.file.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let summary_text = format_scan_summary(
+        &files,
+        &envelope.findings,
+        envelope.suppressed.len(),
+        &envelope.warnings,
+        &envelope.engine,
+        &webhook_note,
+    );
+
+    let json_text = serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "[]".to_string());
+
+    Ok(CallToolResult::success(vec![ToolContent::text(summary_text), ToolContent::text(json_text)]))
+}
+
 #[async_trait]
 impl Tool for MockScanTool {
     fn info(&self) -> ToolInfo {
-        let mut properties = std::collections::HashMap::new();
-        properties.insert(
-            "code".to_string(),
-            json!({
-                "type": "string",
-                "description": "Source code snippet to scan (required unless scan_file=true)"
-            }),
-        );
-        properties.insert(
-            "path".to_string(),
-            json!({
-                "type": "string",
-                "description": "Optional file path for reporting; when scan_file=true and code is empty, read from this file/dir."
-            }),
-        );
-        properties.insert(
-            "scan_file".to_string(),
-            json!({
-                "type": "boolean",
-                "description": "If true and code is empty, read from path (file or directory). When code is non-empty, scans code only.",
-                "default": false
-            }),
-        );
-
-        let input_schema = InputSchema::new("object").with_properties(properties);
-
         ToolInfo::new(
             "scan_opengrep",
-            "Returns vulnerabilities via unified scan pipeline (Opengrep if configured, Native/Tree-sitter, Mock keywords). Now outputs ScanEnvelopeV1 for consistency across CLI/MCP/Web.",
-            input_schema,
+            "Legacy name (prefer `scan_code`). Returns vulnerabilities via unified scan pipeline (Opengrep if configured, Native/Tree-sitter, Mock keywords). Outputs ScanEnvelopeV1 for consistency across CLI/MCP/Web.",
+            scan_input_schema(),
         )
     }
 
     async fn call(&self, arguments: Option<Value>) -> Result<CallToolResult> {
-        let args = arguments.unwrap_or_else(|| json!({}));
-        let req: ScanRequest =
-            serde_json::from_value(args).map_err(|e| McpError::InvalidParams(e.to_string()))?;
+        call_unified_scan(arguments).await
+    }
+}
 
-        let scan_file = req.scan_file.unwrap_or(false);
-        let code = req.code.unwrap_or_default();
+#[async_trait]
+impl Tool for ScanCodeTool {
+    fn info(&self) -> ToolInfo {
+        ToolInfo::new(
+            "scan_code",
+            "Scans code (snippet or file/dir) via GitAI unified scan pipeline. Outputs ScanEnvelopeV1.",
+            scan_input_schema(),
+        )
+    }
 
-        // 准备输入
-        let inputs = prepare_inputs(code, req.path, scan_file)?;
-
-        // 推断 .gitaiignore root
-        let ignore_root = infer_ignore_root();
-
-        // 执行统一扫描（通过 services 统一封装）
-        let envelope = scan_inputs(inputs, ignore_root)
-            .await
-            .map_err(|e| McpError::InternalError(e.to_string()))?;
-
-        // Webhook 推送（如果配置）
-        // Note: put the status near the top of summary (many MCP clients truncate long output).
-        let webhook_note = match std::env::var("SCAN_WEBHOOK_URL") {
-            Ok(url) if !url.trim().is_empty() => {
-                let token = std::env::var("SCAN_INGEST_TOKEN").ok();
-                post_scan_webhook(url, token, &envelope).await
-            }
-            Ok(_) => "Webhook: disabled (empty SCAN_WEBHOOK_URL)".to_string(),
-            Err(_) => "Webhook: disabled (set SCAN_WEBHOOK_URL=http://127.0.0.1:8080/scan/ingest)"
-                .to_string(),
-        };
-
-        // 格式化输出
-        let files: Vec<String> = envelope
-            .findings
-            .iter()
-            .map(|f| f.location.file.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let summary_text = format_scan_summary(
-            &files,
-            &envelope.findings,
-            envelope.suppressed.len(),
-            &envelope.warnings,
-            &envelope.engine,
-            &webhook_note,
-        );
-
-        let json_text =
-            serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| "[]".to_string());
-
-        Ok(CallToolResult::success(vec![
-            ToolContent::text(summary_text),
-            ToolContent::text(json_text),
-        ]))
+    async fn call(&self, arguments: Option<Value>) -> Result<CallToolResult> {
+        call_unified_scan(arguments).await
     }
 }
 
@@ -337,7 +368,7 @@ fn format_scan_summary(
     };
 
     let mut lines = Vec::new();
-    lines.push("扫描结果（scan_opengrep）".to_string());
+    lines.push("扫描结果".to_string());
     lines.push(format!("路径: {file_label}"));
     lines.push(format!("引擎: {engine_label}"));
     if !webhook_note.trim().is_empty() {

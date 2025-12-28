@@ -44,7 +44,7 @@
 
 ## 3. 暴露的 MCP 能力（tools/resources/prompts）
 
-- Tools（常用）：`scan_opengrep`, `architecture_summary`, `architecture_graph`, `suggest_fix`, `github_issue_context`, `validate_jsonl`, `echo`
+- Tools（常用）：`scan_code`（推荐）, `scan_opengrep`（legacy）, `architecture_summary`, `architecture_graph`, `suggest_fix`, `github_issue_context`, `validate_jsonl`, `echo`
 - Resources：`gitai://docs/project_brief`, `gitai://docs/course_roadmap`, `gitai://docs/github_integration`, `gitai://docs/gitaiignore`
 - Prompts：`requirements_alignment`, `secure_fix`
 

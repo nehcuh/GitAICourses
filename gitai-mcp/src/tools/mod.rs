@@ -19,6 +19,6 @@ pub use echo::EchoTool;
 pub use github_issue::GitHubIssueContextTool;
 pub use ide_guard::IdeGuardTool;
 pub use jsonl::JsonlValidateTool;
-pub use mock_scan::MockScanTool;
+pub use mock_scan::{MockScanTool, ScanCodeTool};
 pub use patch_validate::PatchValidateTool;
 pub use suggest_fix::SuggestFixTool;

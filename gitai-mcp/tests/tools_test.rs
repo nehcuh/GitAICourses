@@ -325,6 +325,48 @@ async fn test_scan_opengrep_fallback_to_mock() {
 }
 
 #[tokio::test]
+async fn test_scan_code_fallback_to_mock() {
+    let _guard = lock_env().await;
+    // Force fallback regardless of developer machine state.
+    unsafe {
+        std::env::set_var("OPENGREP_BIN", "/__gitai__/missing/opengrep");
+        std::env::set_var("SEMGREP_RULES_PATH", "/__gitai__/missing/semgrep-rules");
+    }
+
+    let mut server = McpServer::with_default_config();
+    server
+        .tool_registry_mut()
+        .register(Arc::new(ScanCodeTool::new()))
+        .unwrap();
+
+    let client_info = ClientInfo::new("TestClient");
+    let init_params = InitializeParams::new("2024-11-05", client_info);
+    server.handle_initialize(init_params).unwrap();
+
+    let params = json!({
+        "name": "scan_code",
+        "arguments": { "code": "let password = \"123\"; // TODO" }
+    });
+    let request = Request::new(80, "tools/call").with_params(params);
+    let response = server.handle_request(request).await.unwrap();
+
+    assert!(response.is_success());
+    let result = response.result.unwrap();
+    let call_result: CallToolResult = serde_json::from_value(result).unwrap();
+    assert_eq!(call_result.content.len(), 2);
+    assert!(text_at(&call_result, 0).contains("扫描结果"));
+
+    let output = text_at(&call_result, 1);
+    let envelope: serde_json::Value = serde_json::from_str(output).unwrap();
+    assert_eq!(
+        envelope.get("version").and_then(|v| v.as_str()),
+        Some(gitai_core::SCAN_ENVELOPE_VERSION_V1)
+    );
+    let arr = envelope.get("findings").and_then(|v| v.as_array()).unwrap();
+    assert!(!arr.is_empty());
+}
+
+#[tokio::test]
 async fn test_scan_opengrep_webhook_error_is_surfaced_in_summary() {
     let _guard = lock_env().await;
     unsafe {

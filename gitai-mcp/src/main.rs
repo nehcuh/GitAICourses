@@ -7,7 +7,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use gitai_mcp::{
     ArchitectureGraphTool, ArchitectureTool, EchoTool, GitHubIssueContextTool, IdeGuardTool,
     JsonlValidateTool, McpServer, MockScanTool, PatchValidateTool, RequirementAlignmentPrompt,
-    ResourceInfo, SecureFixPrompt, ServerConfig, SuggestFixTool, ToolRegistry,
+    ResourceInfo, ScanCodeTool, SecureFixPrompt, ServerConfig, SuggestFixTool, ToolRegistry,
     handshake::ServerCapabilities,
 };
 
@@ -116,6 +116,7 @@ fn register_default_tools(
     include_git_changes: bool,
 ) -> gitai_mcp::Result<()> {
     registry.register(Arc::new(EchoTool::new()))?;
+    registry.register(Arc::new(ScanCodeTool::new()))?;
     registry.register(Arc::new(MockScanTool::new()))?;
     registry.register(Arc::new(SuggestFixTool::new()))?;
     registry.register(Arc::new(PatchValidateTool::new()))?;
