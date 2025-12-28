@@ -39,7 +39,7 @@
    - 路径解析：确保 `cwd` 指向仓库；传递的文件路径相对该目录。
 
 ## 3. VSCode / Browser / 通用 MCP 配置
-使用同一 JSON 方案（例如 Cursor/Claude/Browser MCP 扩展）：
+### 3.1 通用 JSON（Cursor/Claude/Browser MCP 扩展通用）
 ```json
 {
   "mcpServers": {
@@ -58,6 +58,32 @@
 - 如果客户端要求 `stdio` 专用命令，可用 `command: "/path/to/gitai-mcp"`，`args: ["--stdio", "--protocol-version", "2024-11-05"]`。
 - 验证：在客户端的 MCP 检查面板运行 `tools/list`；调用 `echo`/`scan_opengrep` 验证 stdio 流畅。
 - 调试：将 `--log-level=debug` 加入 args，查看客户端日志或终端输出。
+
+### 3.2 VSCode MCP 扩展（示例步骤）
+1) 安装 MCP 扩展（如 “Model Context Protocol” 相关插件）。
+2) 在工作区 `.vscode/settings.json` 添加配置：
+```json
+{
+  "mcp.servers": [
+    {
+      "name": "gitai",
+      "command": "/path/to/gitai",
+      "args": ["mcp", "--include-git-changes", "--protocol-version", "2024-11-05"],
+      "env": {
+        "cwd": "/your/repo",
+        "OPENGREP_BIN": "/Users/you/.cargo/bin/opengrep",
+        "SEMGREP_RULES_PATH": "/Users/you/.cache/semgrep-rules"
+      }
+    }
+  ]
+}
+```
+3) 重启 VSCode，打开命令面板检查 MCP 连接状态（常见命令：List Tools / Send Request）。
+4) 快速验证：运行 `tools/list`，然后 `tools/call` 选择 `echo` 或 `scan_opengrep`。
+5) 常见问题：
+   - 路径/权限：确保 VSCode 进程能访问二进制与规则路径。
+   - 工作目录：`cwd` 必须指向待扫描仓库根，否则相对路径解析失败。
+   - 代理/网络：若规则在本地但仍无结果，检查 `SEMGREP_RULES_PATH` 是否存在。
 
 ## 4. 功能验证步骤
 - Python 脚本（通用）：`python3 examples/test_ide_tools.py`（列工具并调用 `echo`/`scan_opengrep`）。
