@@ -367,6 +367,8 @@ pub fn normalize_path_input(raw: &str) -> String {
 
 ## 参考资料
 
+- 统一指引：[`docs/mcp_client_guide.md`](mcp_client_guide.md)
+
 - [MCP Protocol](https://modelcontextprotocol.io/)
 - [Zed Editor Documentation](https://zed.dev/)
 - [GitAI README](../README.md)

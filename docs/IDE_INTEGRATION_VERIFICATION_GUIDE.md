@@ -397,6 +397,8 @@ python3 examples/test_real_world_scenarios.py
 
 ### GitAI 文档
 
+- 统一指引：[`docs/mcp_client_guide.md`](mcp_client_guide.md)
+
 - [GitAI README](../README.md)
 - [GitAI API Documentation](../API.md)
 - [IDE Integration Summary](IDE_INTEGRATION_SUMMARY.md)

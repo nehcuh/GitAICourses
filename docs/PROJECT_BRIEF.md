@@ -67,6 +67,7 @@ flowchart LR
 - MCP 客户端指引：整理 Cherry/Cursor 配置模板与常见故障排查（协议版本告警、env 未设置、二进制路径错误）。
 
 ### MCP 客户端排障（速查）
+> 统一指引：见 `docs/mcp_client_guide.md`
 - 协议版本不匹配：服务端已放宽校验，客户端若提示版本不一致，确认 CLI 版本或显式设置 `--protocol-version=2024-11-05`。
 - ENV 缺失：真实扫描需 `OPENGREP_BIN`、规则目录（默认 `~/.cache/semgrep-rules`）；Webhook 需 `SCAN_WEBHOOK_URL`；架构/扫描鉴权分别用 `ARCH_TOKEN`、`SCAN_INGEST_TOKEN`。
 - Guard→Web：如需把 `gitai guard` 的报告写入 Web（`/guard/ingest`），设置 `GUARD_WEBHOOK_URL`（可选 `GUARD_INGEST_TOKEN`）。
