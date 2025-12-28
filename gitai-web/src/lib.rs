@@ -847,17 +847,29 @@ async fn arch_dashboard() -> Html<String> {
     const searchEl = document.getElementById('search');
     let evtSource = null;
 
+    function readToken() {
+        const m = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
+        return (m && m[2]) || '';
+    }
+    function writeToken(token) {
+        if (token) {
+            document.cookie = `gitai_token=${token}; path=/; max-age=31536000; SameSite=Strict`;
+        } else {
+            document.cookie = 'gitai_token=; path=/; max-age=0; SameSite=Strict';
+        }
+    }
+
     const params = new URLSearchParams(location.search);
-    const cookieMatch = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
     const tokenFromUrl = params.get('auth') || '';
-    const token = (cookieMatch && cookieMatch[2]) || tokenFromUrl;
-    authEl.value = token;
+    let token = readToken();
     if (tokenFromUrl) {
+        token = tokenFromUrl;
+        writeToken(tokenFromUrl);
         params.delete('auth');
         const newUrl = location.pathname + (params.toString() ? '?' + params.toString() : '');
         history.replaceState({}, '', newUrl);
-        document.cookie = `gitai_token=${tokenFromUrl}; path=/; max-age=31536000; SameSite=Strict`;
     }
+    authEl.value = token;
 
     function ping(msg) {
       toast.textContent = msg;
@@ -1008,11 +1020,7 @@ async fn arch_dashboard() -> Html<String> {
         try { evtSource.close(); } catch (_) {}
       }
       const auth = (authEl.value || '').trim();
-      if (auth) {
-        document.cookie = `gitai_token=${auth}; path=/; max-age=31536000; SameSite=Strict`;
-      } else {
-        document.cookie = 'gitai_token=; path=/; max-age=0; SameSite=Strict';
-      }
+      writeToken(auth);
       const url = '/arch/events';
       evtSource = new EventSource(url);
       evtSource.onmessage = (e) => {
@@ -1803,10 +1811,30 @@ async fn guard_dashboard() -> Html<String> {
     const toast = document.getElementById('toast');
     const reloadBtn = document.getElementById('reload');
 
+    function readToken() {
+        const m = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
+        return (m && m[2]) || '';
+    }
+    function writeToken(token) {
+        if (token) {
+            document.cookie = `gitai_token=${token}; path=/; max-age=31536000; SameSite=Strict`;
+        } else {
+            document.cookie = 'gitai_token=; path=/; max-age=0; SameSite=Strict';
+        }
+    }
+
     const params = new URLSearchParams(location.search);
     // Load auth from cookie or URL (URL only for backward-compat)
-    const cookieMatch = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
-    authEl.value = (cookieMatch && cookieMatch[2]) || params.get('auth') || '';
+    let token = readToken();
+    const tokenFromUrl = params.get('auth') || '';
+    if (tokenFromUrl) {
+        token = tokenFromUrl;
+        params.delete('auth');
+        const newUrl = location.pathname + (params.toString() ? '?' + params.toString() : '');
+        history.replaceState({}, '', newUrl);
+        writeToken(tokenFromUrl);
+    }
+    authEl.value = token;
     statusFilterEl.value = params.get('status') || '';
     failOnFilterEl.value = params.get('fail_on') || '';
 
@@ -1816,12 +1844,7 @@ async fn guard_dashboard() -> Html<String> {
 
     function syncFilters() {
         const p = new URLSearchParams(location.search);
-        if (authEl.value) {
-            document.cookie = `gitai_token=${authEl.value}; path=/; max-age=31536000; SameSite=Strict`;
-            p.delete('auth'); // Do not leak in URL
-        } else {
-            document.cookie = 'gitai_token=; path=/; max-age=0; SameSite=Strict';
-        }
+        writeToken((authEl.value || '').trim());
         if (statusFilterEl.value) p.set('status', statusFilterEl.value);
         else p.delete('status');
         if (failOnFilterEl.value) p.set('fail_on', failOnFilterEl.value);
@@ -1832,16 +1855,12 @@ async fn guard_dashboard() -> Html<String> {
     }
 
     function api(path) {
-      const auth = (authEl.value || '').trim();
-      if (auth) {
-        document.cookie = `gitai_token=${auth}; path=/; max-age=31536000; SameSite=Strict`;
-      }
+      writeToken((authEl.value || '').trim());
       return path;
     }
 
     function apiWithFilters(path) {
-      const auth = (authEl.value || '').trim();
-      if (auth) document.cookie = `gitai_token=${auth}; path=/; max-age=31536000; SameSite=Strict`;
+      writeToken((authEl.value || '').trim());
       const url = new URL(path, location.origin);
       if (statusFilterEl.value) url.searchParams.set('status', statusFilterEl.value);
       if (failOnFilterEl.value) url.searchParams.set('fail_on', failOnFilterEl.value);
@@ -2278,20 +2297,16 @@ async fn scan_dashboard() -> Html<String> {
                 const p = new URLSearchParams(location.search);
                 const local = JSON.parse(localStorage.getItem('gitai_scan_state') || '{}');
                 
-                // Auth: URL -> Cookie -> Local
-                let token = p.get('auth');
-                if (token) {
-                     document.cookie = `gitai_token=${token}; path=/; max-age=31536000; SameSite=Strict`;
-                     // Clean URL
+                let token = readToken();
+                const tokenFromUrl = p.get('auth');
+                if (tokenFromUrl) {
+                     token = tokenFromUrl;
+                     writeToken(tokenFromUrl);
                      p.delete('auth');
                      const newUrl = location.pathname + (p.toString() ? '?' + p.toString() : '');
                      history.replaceState({}, '', newUrl);
-                } else {
-                     const match = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
-                     if (match) token = match[2];
-                     else token = local.auth || '';
                 }
-                authEl.value = token;
+                authEl.value = token || '';
 
                 viewEl.value = p.get('view') || local.view || 'latest';
                 sevEl.value = p.get('sev') || local.sev || '';
@@ -2304,7 +2319,6 @@ async fn scan_dashboard() -> Html<String> {
 
             function syncState() {
                 const s = {
-                    auth: authEl.value,
                     view: viewEl.value,
                     sev: sevEl.value,
                     sort: sortEl.value,
