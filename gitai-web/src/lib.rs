@@ -848,7 +848,16 @@ async fn arch_dashboard() -> Html<String> {
     let evtSource = null;
 
     const params = new URLSearchParams(location.search);
-    authEl.value = params.get('auth') || '';
+    const cookieMatch = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
+    const tokenFromUrl = params.get('auth') || '';
+    const token = (cookieMatch && cookieMatch[2]) || tokenFromUrl;
+    authEl.value = token;
+    if (tokenFromUrl) {
+        params.delete('auth');
+        const newUrl = location.pathname + (params.toString() ? '?' + params.toString() : '');
+        history.replaceState({}, '', newUrl);
+        document.cookie = `gitai_token=${tokenFromUrl}; path=/; max-age=31536000; SameSite=Strict`;
+    }
 
     function ping(msg) {
       toast.textContent = msg;
@@ -999,7 +1008,12 @@ async fn arch_dashboard() -> Html<String> {
         try { evtSource.close(); } catch (_) {}
       }
       const auth = (authEl.value || '').trim();
-      const url = auth ? `/arch/events?auth=${encodeURIComponent(auth)}` : '/arch/events';
+      if (auth) {
+        document.cookie = `gitai_token=${auth}; path=/; max-age=31536000; SameSite=Strict`;
+      } else {
+        document.cookie = 'gitai_token=; path=/; max-age=0; SameSite=Strict';
+      }
+      const url = '/arch/events';
       evtSource = new EventSource(url);
       evtSource.onmessage = (e) => {
         try {
@@ -1790,7 +1804,9 @@ async fn guard_dashboard() -> Html<String> {
     const reloadBtn = document.getElementById('reload');
 
     const params = new URLSearchParams(location.search);
-    authEl.value = params.get('auth') || '';
+    // Load auth from cookie or URL (URL only for backward-compat)
+    const cookieMatch = document.cookie.match(/(^|;)\s*gitai_token=([^;]+)/);
+    authEl.value = (cookieMatch && cookieMatch[2]) || params.get('auth') || '';
     statusFilterEl.value = params.get('status') || '';
     failOnFilterEl.value = params.get('fail_on') || '';
 
@@ -1800,8 +1816,12 @@ async fn guard_dashboard() -> Html<String> {
 
     function syncFilters() {
         const p = new URLSearchParams(location.search);
-        if (authEl.value) p.set('auth', authEl.value);
-        else p.delete('auth');
+        if (authEl.value) {
+            document.cookie = `gitai_token=${authEl.value}; path=/; max-age=31536000; SameSite=Strict`;
+            p.delete('auth'); // Do not leak in URL
+        } else {
+            document.cookie = 'gitai_token=; path=/; max-age=0; SameSite=Strict';
+        }
         if (statusFilterEl.value) p.set('status', statusFilterEl.value);
         else p.delete('status');
         if (failOnFilterEl.value) p.set('fail_on', failOnFilterEl.value);
@@ -1813,16 +1833,16 @@ async fn guard_dashboard() -> Html<String> {
 
     function api(path) {
       const auth = (authEl.value || '').trim();
-      if (!auth) return path;
-      const url = new URL(path, location.origin);
-      url.searchParams.set('auth', auth);
-      return url.pathname + '?' + url.searchParams.toString();
+      if (auth) {
+        document.cookie = `gitai_token=${auth}; path=/; max-age=31536000; SameSite=Strict`;
+      }
+      return path;
     }
 
     function apiWithFilters(path) {
       const auth = (authEl.value || '').trim();
+      if (auth) document.cookie = `gitai_token=${auth}; path=/; max-age=31536000; SameSite=Strict`;
       const url = new URL(path, location.origin);
-      if (auth) url.searchParams.set('auth', auth);
       if (statusFilterEl.value) url.searchParams.set('status', statusFilterEl.value);
       if (failOnFilterEl.value) url.searchParams.set('fail_on', failOnFilterEl.value);
       return url.pathname + '?' + url.searchParams.toString();
@@ -2352,7 +2372,6 @@ async fn scan_dashboard() -> Html<String> {
 
             async function loadRuns() {
               const params = new URLSearchParams({limit: '20'});
-              if (authEl.value) params.set('auth', authEl.value);
               try {
                   const res = await fetch('/scan/runs?' + params.toString());
                   const json = await res.json().catch(() => ({}));
@@ -2388,7 +2407,6 @@ async fn scan_dashboard() -> Html<String> {
             async function loadSpecificRun(scanId) {
                 if (!scanId) return;
                 const params = new URLSearchParams({scan_id: scanId});
-                if (authEl.value) params.set('auth', authEl.value);
                 state.runInfo = null;
                 
                 try {
@@ -2424,7 +2442,6 @@ async fn scan_dashboard() -> Html<String> {
 
             async function loadResults() {
               const params = new URLSearchParams();
-              if (authEl.value) params.set('auth', authEl.value);
               // Load all results (set a high limit to avoid pagination issues)
               params.set('limit', '10000');
               state.runInfo = null;
@@ -2473,7 +2490,6 @@ async fn scan_dashboard() -> Html<String> {
             
             async function loadHistory() {
                  const params = new URLSearchParams({limit: '500'});
-                 if (authEl.value) params.set('auth', authEl.value);
                  state.runInfo = null;
                  try {
                      const res = await fetch('/scan/history?' + params.toString());
