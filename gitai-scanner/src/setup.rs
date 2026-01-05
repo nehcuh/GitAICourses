@@ -1,4 +1,4 @@
-use crate::{ScannerError, path_utils};
+use crate::{path_utils, ScannerError};
 use std::path::PathBuf;
 use tempfile::NamedTempFile;
 use tokio::process::Command;

@@ -245,7 +245,25 @@ fn prepare_inputs(
     };
 
     let path_str = normalize_path_input(&path_str);
+
+    // 添加调试信息
+    tracing::debug!(
+        original_path = %path_str,
+        cwd = ?std::env::current_dir(),
+        gitai_root = ?std::env::var("GITAI_ROOT"),
+        cwd_env = ?std::env::var("cwd"),
+        "prepare_inputs: resolving path"
+    );
+
     let (path_buf, resolved_root) = resolve_scan_fs_path(&path_str);
+
+    tracing::debug!(
+        resolved_path = %path_buf.display(),
+        resolved_root = ?resolved_root,
+        path_exists = %path_buf.exists(),
+        "prepare_inputs: path resolution result"
+    );
+
     if !path_buf.exists() {
         let resolved = if resolved_root.is_some() && !path_buf.is_absolute() {
             String::new()
@@ -338,17 +356,39 @@ fn resolve_scan_fs_path(path_str: &str) -> (PathBuf, Option<PathBuf>) {
         return (path, None);
     }
 
+    // 优先使用环境变量设置
     if let Some(root) = scan_root_env_path() {
-        return (root.join(&path), Some(root));
+        let resolved = root.join(&path);
+        if resolved.exists() {
+            return (resolved, Some(root));
+        }
+    }
+
+    // 如果环境变量配置的路径不存在，尝试自动推断项目根目录
+    if let Some(root) = infer_project_root() {
+        let resolved = root.join(&path);
+        if resolved.exists() {
+            return (resolved, Some(root));
+        }
+    }
+
+    // 最后尝试当前工作目录
+    if let Ok(cwd) = std::env::current_dir() {
+        let resolved = cwd.join(&path);
+        if resolved.exists() {
+            return (resolved, Some(cwd));
+        }
     }
 
     (path, None)
 }
 
 fn scan_root_env_path() -> Option<PathBuf> {
+    // 优先检查 GITAI_ROOT
     if let Ok(v) = std::env::var("GITAI_ROOT") {
         let v = v.trim();
         if !v.is_empty() {
+            tracing::debug!("Using GITAI_ROOT: {}", v);
             return Some(PathBuf::from(v));
         }
     }
@@ -357,10 +397,38 @@ fn scan_root_env_path() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("cwd") {
         let v = v.trim();
         if !v.is_empty() {
+            tracing::debug!("Using cwd env: {}", v);
             return Some(PathBuf::from(v));
         }
     }
 
+    tracing::debug!("No GITAI_ROOT or cwd environment variable set");
+    None
+}
+
+/// 自动推断项目根目录（查找 .git 或 .gitai 目录）
+fn infer_project_root() -> Option<PathBuf> {
+    if let Ok(mut current) = std::env::current_dir() {
+        let max_levels = 20; // 最多向上查找 20 层
+        for _ in 0..max_levels {
+            // 查找 .git 或 .gitai 目录
+            if current.join(".git").exists() || current.join(".gitai").exists() {
+                return Some(current);
+            }
+
+            // 查找 Cargo.toml 或 package.json 等项目标识文件
+            if current.join("Cargo.toml").exists()
+                || current.join("package.json").exists()
+                || current.join("pyproject.toml").exists()
+            {
+                return Some(current);
+            }
+
+            if !current.pop() {
+                break; // 已经到达文件系统根目录
+            }
+        }
+    }
     None
 }
 
@@ -464,13 +532,13 @@ fn format_scan_summary(
 
     for &i in idx.iter().take(MAX_FINDINGS_IN_SUMMARY) {
         let f = &findings[i];
+        let location_display = format_location(f.location.file.as_str(), f.location.line);
         lines.push(format!(
-            "- [{}] {} {} @ {}:{}",
+            "- [{}] {} {} {}",
             severity_label(&f.severity),
             f.id,
             f.title,
-            f.location.file,
-            f.location.line
+            location_display
         ));
         if !f.remediation.is_empty() {
             lines.push(format!("  建议: {}", f.remediation));
@@ -520,4 +588,62 @@ fn severity_label(sev: &Severity) -> &'static str {
         Severity::Medium => "Medium",
         Severity::Low => "Low",
     }
+}
+
+/// 格式化文件位置信息，使其在 IDE 中可点击
+/// 对于存在的文件，生成文件 URI 格式；对于代码片段，使用简化格式
+fn format_location(file: &str, line: u32) -> String {
+    // 检查是否是真实存在的文件
+    if is_real_file(file) {
+        // 尝试获取绝对路径
+        if let Some(abs_path) = get_absolute_path(file) {
+            // 使用绝对路径 + 行号的格式（不使用 file:// 前缀，更兼容 VSCode AI）
+            return format!("{}{}", abs_path, if line > 0 { format!(":{}", line) } else { String::new() });
+        }
+        // 降级到简单格式
+        return format!("{}{}", file, if line > 0 { format!(":{}", line) } else { String::new() });
+    }
+
+    // 对于代码片段（如 snippet.rs），显示为代码片段
+    if file.contains("snippet") || file.contains("demo.") {
+        return format!("[代码片段] 第 {} 行", line);
+    }
+
+    // 默认格式
+    format!("{}{}", file, if line > 0 { format!(":{}", line) } else { String::new() })
+}
+
+/// 检查文件路径是否指向真实存在的文件
+fn is_real_file(file: &str) -> bool {
+    // 排除明显的虚拟文件名（如 snippet.rs）
+    let virtual_patterns = ["snippet", "demo.rs", "snippet.rs", "<stdin>"];
+    for pattern in virtual_patterns {
+        if file.contains(pattern) || file == pattern {
+            return false;
+        }
+    }
+
+    // 尝试检查文件是否存在
+    let path = PathBuf::from(file);
+    if path.is_absolute() {
+        return path.exists();
+    } else {
+        // 对于相对路径，尝试从当前目录解析
+        return std::env::current_dir()
+            .ok()
+            .and_then(|cwd| cwd.join(&path).canonicalize().ok())
+            .map(|p| p.exists())
+            .unwrap_or(false);
+    }
+}
+
+/// 获取文件的绝对路径（标准化为 POSIX 风格）
+fn get_absolute_path(file: &str) -> Option<String> {
+    let path = PathBuf::from(file);
+    let abs_path = if path.is_absolute() {
+        path.canonicalize().ok()?
+    } else {
+        std::env::current_dir().ok()?.join(&path).canonicalize().ok()?
+    };
+    Some(abs_path.to_string_lossy().replace('\\', "/"))
 }

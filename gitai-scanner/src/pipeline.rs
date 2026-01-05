@@ -44,7 +44,7 @@
 //! ```
 
 use crate::remote_sast::{
-    SastClient, SastScanInput, SastScanRequest, remote_sast_fallback_finding,
+    remote_sast_fallback_finding, SastClient, SastScanInput, SastScanRequest,
 };
 use crate::{
     GitAiIgnore, MockScanner, OpengrepScanner, ScannerError, SuppressedFinding, Vulnerability,
@@ -411,13 +411,11 @@ mod tests {
         .unwrap();
 
         assert!(!result.envelope.findings.is_empty());
-        assert!(
-            result
-                .envelope
-                .findings
-                .iter()
-                .any(|f| f.id == "G-002" || f.id == "G-003")
-        );
+        assert!(result
+            .envelope
+            .findings
+            .iter()
+            .any(|f| f.id == "G-002" || f.id == "G-003"));
         assert!(result.envelope.engine.contains("native"));
         assert!(result.envelope.engine.contains("mock"));
     }
